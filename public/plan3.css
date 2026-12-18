@@ -18,12 +18,24 @@
      这里用「极低底 + 强饱和 + 边缘光 + 色散」逼近，这是 CSS 范围内的上限。
    ============================================================ */
 
+:root {
+  --cf-btn-bg: rgba(255, 255, 255, .62);
+  --cf-btn-bg-hover: rgba(255, 255, 255, .82);
+}
+html.theme--dark {
+  --cf-btn-bg: rgba(46, 49, 57, .78);
+  --cf-btn-bg-hover: rgba(58, 62, 72, .88);
+}
+
 @media (min-width: 601px) {
   :root {
     --cf-w: 72px;
     --cf-w-hover: 224px;
     --cf-bar-h: 58px;
     --cf-ease: cubic-bezier(.22, .61, .36, 1);
+    /* 参照用户 demo：侧栏胶囊 + 顶栏悬浮，四边留 16px 空隙（demo 的 --gap） */
+    --cf-gap: 16px;
+    --cf-side-left: 16px;
 
     /* ---- 液态玻璃（v11：改由 WebGL 折射接管）----
        现在玻璃的观感全部来自 /glass.js 的 shader：把站点壁纸当纹理，
@@ -33,17 +45,74 @@
        ⚠ 这一版**没有任何边缘高光**。上一版那几条 inset 白线是我拿
          box-shadow 硬刷上去的，跟真玻璃没关系，也正是用户说的"很刺眼"。
          现在边缘的亮完全来自折射本身。 */
-    --cf-glass: rgba(255, 255, 255, .46);
+    --cf-glass: var(--cf-glass-bg);
     --cf-filter: blur(20px) saturate(150%);
     --cf-shadow: 0 12px 40px -20px rgba(15, 23, 42, .28);
+
+    /* ---- 暗色模式配色（2026-12-04）----
+       之前卡片/按钮/表格的底色全是写死的 rgba(255,255,255,.xx)，
+       Hydro 的 theme--dark 变量根本盖不住 → 切到暗色时整页还是亮底，
+       深色文字压在亮底上糊成一片（用户说"暗黑模式一坨"）。
+       现在把这些底色抽成变量：亮色用白，暗色在下面 html.theme--dark 里覆盖。 */
+    --cf-card-bg: rgba(255, 255, 255, .24);      /* 主卡片 */
+    --cf-card-bg-2: rgba(255, 255, 255, .16);    /* 次级卡片 / 侧边小卡 */
+    --cf-panel-bg: rgba(255, 255, 255, .20);     /* 代码块等面板 */
+    --cf-hover-bg: rgba(255, 255, 255, .68);      /* 菜单/导航项 hover */
+    --cf-active-bg: rgba(255, 255, 255, .84);     /* 按下 */
+    --cf-on-bg: rgba(255, 255, 255, .72);         /* 当前项 */
+    --cf-glass-bg: rgba(255, 255, 255, .46);      /* 玻璃兜底 */
+    --cf-text: #2f4056;                           /* 玻璃上的文字 */
+    --cf-text-strong: #12283f;
+    --cf-text-muted: #5a6a7e;
+    --cf-accent: #0b3b8c;
+    --cf-sep: rgba(255, 255, 255, .3);            /* 分隔线 */
+    --cf-table-bg: rgba(255, 255, 255, .18);      /* 表格整块底 */
+    --cf-code-bg: rgba(255, 255, 255, .85);
   }
+
+  /* ---- 暗色模式覆盖 ---- */
+  html.theme--dark {
+    --cf-card-bg: rgba(30, 32, 38, .42);
+    --cf-card-bg-2: rgba(30, 32, 38, .28);
+    --cf-panel-bg: rgba(24, 26, 31, .34);
+    --cf-hover-bg: rgba(255, 255, 255, .10);
+    --cf-active-bg: rgba(255, 255, 255, .16);
+    --cf-on-bg: rgba(11, 87, 201, .30);
+    --cf-glass-bg: rgba(18, 20, 24, .55);
+    --cf-text: #d8dee9;
+    --cf-text-strong: #f0f4f8;
+    --cf-text-muted: #9aa7b4;
+    --cf-accent: #7db3ff;
+    --cf-sep: rgba(255, 255, 255, .10);
+    --cf-table-bg: rgba(20, 22, 26, .30);
+    --cf-code-bg: rgba(16, 18, 22, .86);
+    --cf-glass: rgba(18, 20, 24, .55);
+    --cf-shadow: 0 12px 40px -20px rgba(0, 0, 0, .70);
+  }
+
+  /* ---------- Hydro 主程序的装饰 canvas 压到玻璃之下 ----------
+     entry.js 会在 .main 里插一张全屏涂鸦 canvas（id 形如 c_n19/c_n24，
+     position:fixed / z-index:-1 / opacity:.5）。它在自己的层叠上下文里实际
+     绘制会压到玻璃 canvas(cf-glass-canvas, z-index:-1)之上，在顶栏中间切出
+     一条水平线、上下高光不一致。放这里（而不是只放 glass.js）是为了
+     即使 glass.js 被浏览器/CDN 缓存住旧版，这条 CSS 也能先生效。 */
+  canvas[id^="c_n"] { display: none !important; }
+
+  /* Hydro 原生顶栏的投影层：fixed top:0 / height:45px / 全宽 / 带黑色投影。
+     那是给旧版贴顶顶栏用的，新版顶栏已经悬浮（top:16px / 圆角 / 自带投影），
+     这条旧投影留在顶栏下方 45~51px 处形成一条与玻璃边缘对不上的暗带
+     （就是用户说的"顶栏下半段偏暗/有一条线"）。隐藏它，投影只由玻璃自己画。 */
+  .nav--shadow { display: none !important; }
 
   /* ---------- 原生 .nav：只当用户区定位容器 ---------- */
   .nav.slideout-menu {
+    /* 作为用户区的定位容器，z-index 必须和顶栏 .cf-bar(502) 同层：
+       过高会在顶栏玻璃上顶出一块浅色区域（截图里那个盖住玻璃的方块），
+       且它创建的堆叠上下文会让孩子逃不出去。降到 502 与顶栏同层即可。 */
     position: fixed !important;
     top: 0; left: 0;
     width: 1px; height: 1px;
-    z-index: 504;
+    z-index: 502;
     background: none !important;
     box-shadow: none !important;
     pointer-events: none;
@@ -57,8 +126,11 @@
   /* ================= 侧栏 ================= */
   .cf-side {
     position: fixed;
-    top: 0; bottom: 0; left: 0;
+    /* 2026-12-04：左胶囊已集成进侧栏，侧栏往上拉长到和右胶囊齐平（top:16px）。
+       border-radius 取宽度一半 → 两端全圆。 */
+    top: var(--cf-gap); bottom: var(--cf-gap); left: var(--cf-side-left);
     width: var(--cf-w);
+    border-radius: calc(var(--cf-w) / 2);
     z-index: 503;               /* 高于顶栏，盖住它向左扩散的投影 */
     display: flex;
     flex-direction: column;
@@ -66,40 +138,45 @@
     -webkit-backdrop-filter: var(--cf-filter);
     backdrop-filter: var(--cf-filter);
     box-shadow: var(--cf-shadow);
-    transition: width .28s var(--cf-ease);
+    transition: width .28s var(--cf-ease), border-radius .28s var(--cf-ease);
   }
-  .cf-side:hover { width: var(--cf-w-hover); }
+  /* hover 展开成菜单时收窄圆角（全圆太浪费两侧空间），收起时恢复胶囊 */
+  .cf-side:hover { width: var(--cf-w-hover); border-radius: 20px; }
 
-  /* ================= 顶栏 ================= */
+  /* ================= 顶栏（左上胶囊） =================
+     2026-12-04 用户要求：顶栏拆成左右两个胶囊，中间空出来。
+       · 左胶囊 = 本元素 .cf-bar，只放当前页面大标题（题目/工单/比赛…）
+       · 右胶囊 = .nav__list--secondary，放域切换 + 用户菜单/登录注册
+       · 中间不再有横跨全宽的长条，壁纸直接露出来
+     两个胶囊都靠 WebGL 玻璃 canvas 画折射边框（glass.js 的 bar 目标）。 */
   .cf-bar {
+    /* 2026-12-04：用户要求把左胶囊集成进侧栏（展开时 logo 右侧显示大标题），
+       所以这个独立的左上胶囊不再显示。标题由 cf-nav.js 写进 .cf-side__name。 */
+    display: none !important;
     position: fixed;
-    top: 0; right: 0;
-    left: var(--cf-w);
+    top: var(--cf-gap); left: var(--cf-gap);
+    right: auto;
+    width: auto;
     height: var(--cf-bar-h);
+    border-radius: 999px;
     z-index: 502;
     display: flex;
     align-items: center;
-    padding: 0 16px 0 13px;   /* 左 13 是给面包屑每段的 9px padding 让位，文字仍落在 22px */
+    padding: 0 22px;             /* 胶囊左右内边距，文字居中 */
     background: var(--cf-glass);
     -webkit-backdrop-filter: var(--cf-filter);
     backdrop-filter: var(--cf-filter);
-    /* 这里原来有一条 `inset 0 -1px 0 rgba(255,255,255,.7)` ——
-       那就是用户看到的"顶栏底下有一条线"。它再加上 backdrop-filter
-       在底边的采样伪影，叠成一条很显眼的白线。现在两个都去掉了：
-       玻璃的边由 shader 画，CSS 不再自己描边。 */
-    box-shadow: none;
-    transition: left .28s var(--cf-ease);
+    box-shadow: 0 8px 32px rgba(0, 0, 0, .30);
   }
-  .cf-side:hover ~ .cf-bar { left: var(--cf-w-hover); }
   .cf-bar a { cursor: pointer; }
   .cf-crumb, .cf-bar > * { position: relative; z-index: 1; }
 
-  /* 左内边距 13 + 面包屑每段自己的 9px = 文字仍在 22px 处 ——
-     给每段加左右 padding 是为了让 hover 的药丸有呼吸空间。 */
+  /* 左胶囊里只有一个大标题，不需要撑满、不需要分段 */
   .cf-crumb {
-    display: flex; align-items: center; gap: 2px;
-    min-width: 0; flex: 1;
-    font-size: 14px; line-height: 1;
+    display: flex; align-items: center;
+    min-width: 0;
+    font-size: 15px; line-height: 1; font-weight: 600;
+    white-space: nowrap;
   }
   .cf-crumb__sep { color: #c6cfdb; user-select: none; margin: 0 3px; }
   /* 面包屑的每一段都是一个可点的"药丸"（用户要求：顶栏要有鼠标移入的选中效果）：
@@ -117,14 +194,14 @@
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     transition: background .16s ease, color .16s ease, box-shadow .16s ease;
   }
-  .cf-crumb > a { color: #5a6a7e; text-decoration: none; }
+  .cf-crumb > a { color: var(--cf-text-muted); text-decoration: none; }
   .cf-crumb > a:hover {
-    background: rgba(255, 255, 255, .68);
+    background: var(--cf-hover-bg);
     color: #0b3b8c;
     box-shadow: 0 1px 3px rgba(15, 23, 42, .12);
   }
   .cf-crumb > a:active { background: rgba(11, 87, 201, .12); }
-  .cf-crumb > .cf-crumb__cur { color: #12283f; font-weight: 600; }
+  .cf-crumb > .cf-crumb__cur { color: var(--cf-text-strong); font-weight: 600; }
 
   /* ---------- 比赛页的分段按钮（顶栏第二段） ----------
      比赛列表 /  [比赛详情] [题目列表] [比赛成绩]
@@ -135,8 +212,8 @@
     height: 28px; padding: 0 12px;
     border-radius: 999px;
     font-size: 13px; line-height: 1;
-    color: #2f4056; text-decoration: none; white-space: nowrap;
-    background: rgba(255, 255, 255, .46);
+    color: var(--cf-text); text-decoration: none; white-space: nowrap;
+    background: var(--cf-glass-bg);
     /* 描边用**深色发丝线**：本站底子是浅色玻璃，白描边等于没有 */
     box-shadow: inset 0 0 0 1px rgba(47, 64, 86, .16);
     transition: background .16s ease, color .16s ease, box-shadow .16s ease;
@@ -156,23 +233,29 @@
     box-shadow: inset 0 0 0 1px rgba(11, 87, 201, .32);
   }
 
-  /* ================= 用户区（顶栏右侧） ================= */
+  /* ================= 右上胶囊（域切换 + 用户菜单 / 登录注册） =================
+     2026-12-04：顶栏拆两半后，这里独立成右胶囊，和左边 .cf-bar 对称。
+     它自己是 WebGL 玻璃目标（glass.js 的 bar 类，靠 .cf-glass 类），
+     圆角 999px → shader 按元素圆角画胶囊折射边框。
+     z-index 500：低于左胶囊 502，但高于正文；pointer-events 保持 auto 可点。 */
   .nav__list--secondary {
     position: fixed !important;
-    top: 0; right: 16px;
+    top: var(--cf-gap); right: var(--cf-gap);
     width: auto !important;
     height: var(--cf-bar-h);
-    z-index: 505;
+    z-index: 500;
     pointer-events: auto;
     float: none !important;
     display: flex !important;
     flex-direction: row !important;
     align-items: center;
     gap: 2px;
-    margin: 0; padding: 0;
+    margin: 0; padding: 0 10px;
+    border-radius: 999px;        /* 胶囊，两端全圆 */
     list-style: none;
     background: none;
     border-top: 0;
+    box-shadow: 0 8px 32px rgba(0, 0, 0, .30);
   }
   .nav__list--secondary .nav__list-item { float: none !important; width: auto; display: block; }
   .nav__list--secondary .nav__item,
@@ -196,7 +279,7 @@
      和面包屑、比赛 tab 用同一档药丸反馈，整条顶栏的 hover 手感统一 */
   .nav__list--secondary .nav__item:hover,
   .nav__list--secondary .nav__item--round:hover {
-    background: rgba(255, 255, 255, .68);
+    background: var(--cf-hover-bg);
     color: #0b3b8c;
     box-shadow: 0 1px 3px rgba(15, 23, 42, .12);
   }
@@ -219,13 +302,30 @@
     z-index: 520 !important;
     /* 浮层菜单要能读，所以比侧栏/卡片实一点；同样没有描边和高光。
        不套 canvas —— 菜单随时开合，为它维护一张纹理不值得。 */
-    background: rgba(255, 255, 255, .58) !important;
+    background: var(--cf-glass-bg) !important;
     -webkit-backdrop-filter: blur(20px) saturate(150%) !important;
     backdrop-filter: blur(20px) saturate(150%) !important;
     border: 0 !important;
     border-radius: 12px !important;
     box-shadow: 0 18px 44px -18px rgba(15, 23, 42, .40) !important;
     overflow: hidden;
+  }
+  /* ⚠ 2026-12-04 关键修复：上面那条 `.nav__dropdown` 的 !important 白底/blur
+     同时命中了 Hydro dropdown 的**触发器 <li>**（li 自己就带 nav__dropdown 类），
+     于是「渔码坊」「xzy」两个触发器被涂成白底药丸，盖住下面 WebGL 玻璃层
+     —— 用户看到"只有透明没折射，滑动才露出第二层（有折射）"就是它。
+     这里把触发器显式清成透明：特异性 (0,3,1) > 上面 (0,1,0)+!important 同级，
+     两条都带 !important 时比特异性，这条赢。真正的下拉菜单（.menu / #menu-*）
+     不受影响，仍有玻璃底。 */
+  .nav__list--secondary > li.nav__dropdown,
+  .nav__list--secondary > li.nav__list-item {
+    background: transparent !important;
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
+    box-shadow: none !important;
+    border: 0 !important;
+    border-radius: 0 !important;
+    overflow: visible !important;
   }
   .nav__dropdown .menu__link,
   .nav__dropdown .menu__item a,
@@ -238,7 +338,7 @@
     background: rgba(255, 255, 255, .5) !important;
     color: #0b3b8c !important;
   }
-  .nav__list--secondary .menu .menu__seperator { background: rgba(255, 255, 255, .3); }
+  .nav__list--secondary .menu .menu__seperator { background: var(--cf-sep); }
 
   /* ================= 侧栏品牌 / 导航 ================= */
   .cf-side__brand {
@@ -252,7 +352,7 @@
   .cf-side__name {
     max-width: 0; opacity: 0; margin-left: 0; overflow: hidden; white-space: nowrap;
     font-size: 15px; font-weight: 700; letter-spacing: .2px;
-    color: #12304f;
+    color: var(--cf-text-strong);
     transition: max-width .28s var(--cf-ease), opacity .16s ease, margin-left .28s var(--cf-ease);
   }
   .cf-side:hover .cf-side__name { max-width: 210px; opacity: 1; margin-left: 10px; }
@@ -266,14 +366,14 @@
     display: flex; align-items: center; gap: 12px;
     height: 44px; margin: 2px 10px; padding: 0 16px;
     border-radius: 10px;
-    color: #2f4056; font-size: 14px;
+    color: var(--cf-text); font-size: 14px;
     /* 底透明了，可读性靠这一层白色微光顶住 —— 不是加底色 */
     text-shadow: 0 1px 2px rgba(255, 255, 255, .65), 0 0 6px rgba(255, 255, 255, .5);
     text-decoration: none; white-space: nowrap; overflow: hidden;
     box-shadow: none;
     transition: background .18s ease, color .18s ease, box-shadow .18s ease;
   }
-  .cf-si:visited { color: #2f4056; }
+  .cf-si:visited { color: var(--cf-text); }
   /* 侧栏项的鼠标移入 / 当前页高亮。
      ★ v20（2026-10-07 用户要求）：改成和顶栏面包屑**完全同一套「白色方框」**。
        原来是「深色底 rgba(47,64,86,.17) + 左侧 3px 蓝色指示条」，用户不要那个蓝条了。
@@ -287,23 +387,23 @@
        所有 hover 规则整段写在 --on 之前，并补一条 `.cf-si--on:hover`
        把当前页的 hover 再抬一层，否则鼠标停**在当前页**上时高亮反而变淡。 */
   .cf-si:hover {
-    background: rgba(255, 255, 255, .68);
+    background: var(--cf-hover-bg);
     color: #0b3b8c;
     box-shadow: 0 1px 3px rgba(15, 23, 42, .12);
   }
   .cf-si:active {
-    background: rgba(255, 255, 255, .84);
+    background: var(--cf-active-bg);
     box-shadow: 0 1px 2px rgba(15, 23, 42, .10);
   }
   .cf-si--on,
   .cf-si--on:visited {
-    background: rgba(255, 255, 255, .72);
+    background: var(--cf-on-bg);
     color: #0b57c9;
     font-weight: 600;
     box-shadow: 0 1px 3px rgba(15, 23, 42, .14);
   }
   .cf-si--on:hover {
-    background: rgba(255, 255, 255, .88);
+    background: var(--cf-hover-bg);
     color: #0b3b8c;
     box-shadow: 0 1px 3px rgba(15, 23, 42, .14);
   }
@@ -340,12 +440,40 @@
      这里只留兜底外观和投影。**没有边框、没有顶部高光、没有色散描边** ——
      用户上一版看到的就是这三样叠出来的"一层高光"。
 
+     ★★ 2026-10-16 用户报「非液态玻璃的模糊比液态玻璃还卡」—— 这里**不再做 backdrop-filter**。
+     （原来是 `.50 底 + blur(20px) saturate(150%)`。）
+
+     实测（/discuss，三轮取最小 rAF p50；headless 的 rAF 被节流成 16.7ms 的整数倍，
+     所以下面读数只会在 16.7 / 33.3 / 50 / 66.7 … 里出现）：
+       玻璃开（canvas，glass.js 把画布裁到视口）  模糊面积 0 kpx      p50 16.7
+       CSS 兜底 blur(20px)                        模糊面积 5040 kpx   p50 66.7
+       兜底再全局禁 blur                          —                   p50 33.3
+     逐项排除（都在 B 状态即"玻璃关"下测）：
+       · blur 20px → 8px                    → 50.1ms（只是小改善）
+       · 换 saturate(150%)（不做卷积）        → 50.0ms（**一样慢**）
+       · contain:paint / will-change / translateZ / contain:layout paint
+                                            → 83～100ms，全部无效
+       · 把 body::before（position:fixed 的壁纸层）降级为 absolute /
+         加 will-change / 加 contain:paint / translateZ  → 全部 50ms，一律无效
+       ⇒ 代价来自"**页面级元素上存在 backdrop-filter**"这件每帧固定开销，
+         与半径、滤镜种类、壁纸层都无关。
+       /p、/ticket、/、/ranking 四页复测同一结论 —— 连只有 494 kpx 的 /ranking
+       也是 66.7 vs 无模糊 33.3，所以"够小就没事"的下限比预想低得多。
+       反过来：只给面积 ≤140 kpx 的侧栏卡片留模糊时，整体回到地板 33.3ms。
+       ⇒ 处置：**页面级面板不做模糊**；模糊只留给小面积元素
+         （`.section.side` / `.cf-side` / `.cf-bar` / 按钮）。
+
+     ⚠ 底色为什么从 .50 提到 .92：没有模糊之后，.50 的白压不住壁纸上的手绘图，
+       纹样会和正文抢注意力（对照看 /tmp 里的 A/B：c62~c80 明显比 blur 版花）。
+       同一块"卡片内无文字区域"的亮度统计（极差 / 标准差，blur 版作基准 3.8 / 0.95）：
+         .62 → 明显更花      .80 → 20.3 / 2.76
+         .84 → 16.0 / 2.21   .88 → 13.3 / 1.74      .95 → 5.3 / 0.70
+       .92 落在"纹样基本看不见、又不至于变成纯白纸板"之间。
+
      圆角 20px 是 glass.js 直接从 CSS 读走的（KINDS 里 radius:'css'），
      shader 的 SDF 和这里的圆角必须一致，改这里就等于改玻璃的形状。 */
   .slideout-panel .section {
-    background: rgba(255, 255, 255, .50) !important;
-    -webkit-backdrop-filter: blur(20px) saturate(150%);
-    backdrop-filter: blur(20px) saturate(150%);
+    background: var(--cf-card-bg) !important;
     border: 0 !important;
     /* ⚠ 必须 !important：acrylic 插件自己也有一条
        `.slideout-panel .main .section { border-radius: var(--acrylic-radius) }`，
@@ -353,6 +481,16 @@
        （上一版线上就是这样，CSS 明明写了 20px，computed 却是 14px）。 */
     border-radius: 20px !important;
     box-shadow: 0 16px 44px -26px rgba(15, 23, 42, .30) !important;
+  }
+
+  /* 侧栏那种小卡片（270×263 / 270×89，合计 ≤140 kpx）面积小，才值得上真模糊 ——
+     保住一点玻璃性格，代价可忽略（实测整体仍在 33.3ms 地板）。
+     特异性 (0,3,0) 压过上面那条 (0,2,0)，两条都带 !important。
+     固定定位的 .cf-side / .cf-bar 同理，各自带 --cf-filter（见上面的"侧栏 / 顶栏"）。 */
+  .slideout-panel .section.side {
+    background: var(--cf-card-bg-2) !important;
+    -webkit-backdrop-filter: blur(20px) saturate(150%);
+    backdrop-filter: blur(20px) saturate(150%);
   }
   /* 正文不再靠白色微光顶对比度 —— 底色已经够实，加微光反而像发光 */
   .slideout-panel .section .typo,
@@ -403,7 +541,8 @@
     pointer-events: none;
   }
   .cf-glass.cf-side { box-shadow: var(--cf-shadow) !important; }
-  .cf-glass.cf-bar { box-shadow: none !important; }
+  /* 顶栏悬浮投影：glass.js 接管后仍保留 .cf-bar 的浮起阴影（与 demo 一致） */
+  .cf-glass.cf-bar { box-shadow: 0 8px 32px rgba(0, 0, 0, .30) !important; }
 
   /* ---------- 按钮：参考项目里那种玻璃药丸 ----------
      ★★ 2026-10-07：用户报「讨论区回复等按钮没有轮廓」★★
@@ -411,15 +550,16 @@
      根因不是配色，是**玻璃根本接管不了 `<input>`**：
        Hydro 的按钮有一大半是 `<input type="submit" class="… button">`
        —— 登录按钮、讨论区的「回复 (Ctrl+Enter)」「取消」都是。
-       它们会被 KINDS 的 `.slideout-panel .button` 选中，mount() 于是往里面
+       它们会被 KINDS 的按钮选择器选中，mount() 于是往里面
        insertBefore 一个 canvas（空元素不报错但也不渲染，实测 rect 0x0），
        同时又加上 `.cf-glass-on` 把 background 摘成 transparent →
        元素白底没了、画布画不出来，按钮就整个消失了，只剩一颗悬空的字。
 
-     两处一起改：
+     三处一起改：
        ① glass.js 的 collect() 里 skip 掉空元素（INPUT/SELECT/…）——
           它们不再被玻璃"假装接管"，保留下面这套基础外观；
-       ② 基础外观自己带上 **1px 可见描边**。原来写的是 border:0 +
+       ② 基础外观同时覆盖 Hydro 原生按钮和插件自定义的 <button> / 按钮式链接，统一复用 LiquidGlass；
+       ③ 基础外观自己带上 **1px 可见描边**。原来写的是 border:0 +
           rgba(255,255,255,.55) 的底 —— 在浅色壁纸上等于什么都没有。
           白描边同样看不见，所以描边用**深色发丝线** rgba(47,64,86,.20)。
 
@@ -428,10 +568,16 @@
   .slideout-panel .btn,
   .slideout-panel button.btn,
   .slideout-panel input.btn,
-  .slideout-panel .button {
+  .slideout-panel .button,
+  .slideout-panel button,
+  .slideout-panel a[class*="btn"],
+  .slideout-panel a[class*="button"],
+  .slideout-panel input[type="button"],
+  .slideout-panel input[type="submit"],
+  .slideout-panel input[type="reset"] {
     border: 1px solid rgba(47, 64, 86, .20) !important;
     border-radius: 999px !important;
-    background: rgba(255, 255, 255, .62) !important;
+    background: var(--cf-btn-bg) !important;
     -webkit-backdrop-filter: blur(16px) saturate(150%);
     backdrop-filter: blur(16px) saturate(150%);
     box-shadow: 0 1px 2px rgba(15, 23, 42, .10) !important;
@@ -440,8 +586,14 @@
   .slideout-panel .btn:hover,
   .slideout-panel button.btn:hover,
   .slideout-panel input.btn:hover,
-  .slideout-panel .button:hover {
-    background: rgba(255, 255, 255, .82) !important;
+  .slideout-panel .button:hover,
+  .slideout-panel button:hover,
+  .slideout-panel a[class*="btn"]:hover,
+  .slideout-panel a[class*="button"]:hover,
+  .slideout-panel input[type="button"]:hover,
+  .slideout-panel input[type="submit"]:hover,
+  .slideout-panel input[type="reset"]:hover {
+    background: var(--cf-btn-bg-hover) !important;
     border-color: rgba(11, 87, 201, .45) !important;
     box-shadow: 0 2px 8px -3px rgba(15, 23, 42, .24) !important;
   }
@@ -453,7 +605,10 @@
   .slideout-panel .btn.cf-glass.cf-glass-on,
   .slideout-panel button.btn.cf-glass.cf-glass-on,
   .slideout-panel input.btn.cf-glass.cf-glass-on,
-  .slideout-panel .button.cf-glass.cf-glass-on {
+  .slideout-panel .button.cf-glass.cf-glass-on,
+  .slideout-panel button.cf-glass.cf-glass-on,
+  .slideout-panel a[class*="btn"].cf-glass.cf-glass-on,
+  .slideout-panel a[class*="button"].cf-glass.cf-glass-on {
     background: transparent !important;
     border: 0 !important;
     -webkit-backdrop-filter: none !important;
@@ -494,20 +649,35 @@
     backdrop-filter: none !important;
   }
   .slideout-panel pre,
-  .slideout-panel code { background: rgba(255, 255, 255, .85) !important; }
+  .slideout-panel code { background: var(--cf-code-bg) !important; }
 
   /* 表格：整块给一个较实的底，单元格透明继承。
      之前让 td 半透明，文字直接压在花背景上，题库/比赛/评测这些列表页完全没法读 ——
      密集信息区可读性优先，不参与玻璃。 */
   .slideout-panel .data-table,
   .slideout-panel .table {
-    background: rgba(255, 255, 255, .72) !important;
+    background: var(--cf-table-bg) !important;
     border-radius: 10px;
     overflow: hidden;
   }
   .slideout-panel .data-table td,
   .slideout-panel .data-table th { background: transparent !important; }
   .slideout-panel .data-table tr:nth-child(even) td { background: rgba(0, 0, 0, .02) !important; }
+  /* 2026-12-04 暗黑模式斑马纹：Hydro 的 `.theme--dark .data-table tr:nth-child(2n)`
+     给偶数行上 rgb(27,27,27) 黑底（特异性 0,2,2），上面那条透明规则只管 td/th，
+     管不到 tr 自身 → 奇数行透出壁纸(亮)、偶数行黑 → 一行黑一行白。
+     这里把 tr 统一压成透明，斑马纹只保留极淡的 td 差异，明暗两种主题一致。 */
+  .theme--dark .slideout-panel .data-table tr,
+  .theme--dark .slideout-panel .data-table tr:nth-child(2n),
+  .slideout-panel .data-table tr,
+  .slideout-panel .data-table tr:nth-child(2n) { background-color: transparent !important; }
+  .theme--dark .slideout-panel .data-table tr:nth-child(2n) td { background: rgba(255, 255, 255, .045) !important; }
+  /* 暗黑模式下表格整体底色也换成深色半透明，别用浅白 .72 */
+  .theme--dark .slideout-panel .data-table,
+  .theme--dark .slideout-panel .table {
+    background: rgba(20, 22, 26, .72) !important;
+    color: #d8dee9;
+  }
 
   /* ================= 页脚 ================= */
   .footer__links { display: none !important; }
@@ -536,8 +706,10 @@
   html.cf-glass-fail .cf-side { color: #2f4056; }
 
   /* ---------- 主内容区让位 ---------- */
-  .slideout-panel { margin-left: var(--cf-w); }
-  .slideout-panel > .main { padding: calc(var(--cf-bar-h) + 0.75rem) 0 3rem !important; }
+  /* 正文让位：侧栏右缘 = 16(left) + 72(w)，再留 16px 间距 */
+  .slideout-panel { margin-left: calc(var(--cf-side-left) + var(--cf-w) + var(--cf-gap)); }
+  /* 顶栏悬浮后不贴顶：正文顶部留出 gap + 顶栏高 + gap，避免被浮起的顶栏盖住 */
+  .slideout-panel > .main { padding: calc(var(--cf-gap) * 2 + var(--cf-bar-h) + 0.75rem) 0 3rem !important; }
 }
 
 /* ============================================================
@@ -568,9 +740,14 @@
 
   /* ---------- 卡片：这是「内容装进玻璃里」的主体 ----------
      手机屏幕窄，圆角比桌面收一点（16 vs 20），阴影也收一点，
-     免得在单栏布局里显得笨重。 */
+     免得在单栏布局里显得笨重。
+
+     ⚠ 底色 .92（原来是 .50）：窄屏这套是**没有 backdrop-filter**的（模糊由 canvas 提供），
+       而 canvas 只在玻璃开着时才在。用户把「卡片玻璃」关掉、或画布还没挂上时，
+       .50 的白压不住壁纸手绘图，纹样会和正文抢注意力 —— 和宽屏那次是同一个病，
+       数字见上面 min-width 分支里的长注释。 */
   .slideout-panel .section {
-    background: rgba(255, 255, 255, .50) !important;
+    background: var(--cf-card-bg) !important;
     border: 0 !important;
     border-radius: 16px !important;
     box-shadow: 0 10px 30px -20px rgba(15, 23, 42, .30) !important;
@@ -609,21 +786,36 @@
   .slideout-panel .btn,
   .slideout-panel button.btn,
   .slideout-panel input.btn,
-  .slideout-panel .button {
+  .slideout-panel .button,
+  .slideout-panel button,
+  .slideout-panel a[class*="btn"],
+  .slideout-panel a[class*="button"],
+  .slideout-panel input[type="button"],
+  .slideout-panel input[type="submit"],
+  .slideout-panel input[type="reset"] {
     border: 1px solid rgba(47, 64, 86, .20) !important;
     border-radius: 999px !important;
-    background: rgba(255, 255, 255, .62) !important;
+    background: var(--cf-btn-bg) !important;
     box-shadow: 0 1px 2px rgba(15, 23, 42, .10) !important;
     color: #2f4056 !important;
   }
   .slideout-panel .btn:active,
-  .slideout-panel .button:active { background: rgba(255, 255, 255, .82) !important; }
+  .slideout-panel .button:active,
+  .slideout-panel button:active,
+  .slideout-panel a[class*="btn"]:active,
+  .slideout-panel a[class*="button"]:active,
+  .slideout-panel input[type="button"]:active,
+  .slideout-panel input[type="submit"]:active,
+  .slideout-panel input[type="reset"]:active { background: var(--cf-btn-bg-hover) !important; }
   .cf-glass.btn,
   .cf-glass.button,
   .slideout-panel .btn.cf-glass.cf-glass-on,
   .slideout-panel button.btn.cf-glass.cf-glass-on,
   .slideout-panel input.btn.cf-glass.cf-glass-on,
-  .slideout-panel .button.cf-glass.cf-glass-on {
+  .slideout-panel .button.cf-glass.cf-glass-on,
+  .slideout-panel button.cf-glass.cf-glass-on,
+  .slideout-panel a[class*="btn"].cf-glass.cf-glass-on,
+  .slideout-panel a[class*="button"].cf-glass.cf-glass-on {
     background: transparent !important;
     border: 0 !important;
     -webkit-backdrop-filter: none !important;

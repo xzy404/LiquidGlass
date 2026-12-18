@@ -246,43 +246,81 @@
     return box;
   }
 
+  /* 2026-12-04 用户要求：顶栏拆成左右两个胶囊，中间空出来。
+     左胶囊只显示"当前页面的大标题"（题目 / 工单 / 比赛 …），不再显示
+     站点名，也不显示具体名称（如 C1234 题名、比赛名）。
+     右胶囊是域切换 + 用户菜单（未登录是登录/注册）—— 由 .nav__list--secondary 承担。
+     所以这里把原来的多段面包屑简化成一个大标题。 */
+  var PAGE_LABEL = {
+    homepage:               '首页',
+    contest_main:           '比赛',
+    contest_detail:         '比赛',
+    contest_problemlist:    '比赛',
+    contest_scoreboard:     '比赛',
+    contest_detail_problem: '比赛',
+    contest_ranking:        '比赛',
+    problem_main:           '题目',
+    problem_detail:         '题目',
+    discussion_main:        '讨论',
+    discussion_detail:      '讨论',
+    training_main:          '训练',
+    training_detail:        '训练',
+    ranking:                '排名',
+    ticket_main:            '工单',
+    theme_store:            '主题广场',
+    theme_store_admin:      '主题广场',
+    theme_setting:          '主题设置',
+  };
+
+  /* 2026-12-04 用户要求：标题按 URL 第一个路径段显示（/games → 游戏、
+     /theme → 主题），不再依赖 data-page（那玩意儿是 sgs_lobby 这种路由名）。
+     独立域 /d/<域>/... 要先剥掉域前缀。 */
+  var PATH_LABEL = {
+    '': '首页',
+    p: '题目', problem: '题目',
+    contest: '比赛',
+    games: '游戏', game: '游戏',
+    discuss: '讨论',
+    training: '训练',
+    ranking: '排名', rank: '排名',
+    ticket: '工单',
+    theme: '主题',
+    manage: '管理', dashboard: '管理',
+    domain: '域名管理',
+    user: '用户',
+    blog: '博客', file: '文件',
+  };
+
+  function pathLabel() {
+    var p = (location.pathname || '').replace(/^\/d\/[^/]+(?=\/|$)/, '').replace(/^\/+|\/+$/g, '');
+    var seg = p.split('/')[0] || '';
+    return PATH_LABEL[seg] || null;
+  }
+
   function renderCrumb() {
     var host = document.getElementById('cf-crumb');
     if (!host) return;
     var page = document.documentElement.getAttribute('data-page') || '';
-    var def = PAGE_CRUMB[page] || ['site', 'title'];
-
-    var segs = [];
-    for (var i = 0; i < def.length && segs.length < 2; i++) {   /* 硬上限两层 */
-      var k = def[i];
-      /* site 段做成链接：CatchFishOnlineJudge 可点回首页 */
-      if (k === 'site') segs.push({ t: SITE, href: '/' });
-      else if (k === 'contest') segs.push({ t: contestName() || '比赛' });
-      else if (k === 'problem') segs.push({ t: problemName() || docTitle() });
-      else if (k === 'title') { if (docTitle()) segs.push({ t: docTitle() }); }
-      else if (k && k.tabs) { var tb = contestTabs(); if (tb) segs.push({ node: tb }); }
-      else if (k && k.t) segs.push(k);
-    }
-
-    host.textContent = '';
-    for (var j = 0; j < segs.length; j++) {
-      if (j) {
-        var sep = document.createElement('span');
-        sep.className = 'cf-crumb__sep';
-        sep.textContent = '/';
-        host.appendChild(sep);
+    /* 优先 URL 路径段（用户要求），data-page 映射只作兜底 */
+    var label = pathLabel() || PAGE_LABEL[page];
+    if (!label) {
+      /* 兜底：从旧面包屑表里取第一个"分类名"（跳过 site），
+         再不行用 <title> 的第一段，最后才用 SITE。 */
+      var def = PAGE_CRUMB[page] || [];
+      for (var i = 0; i < def.length; i++) {
+        if (def[i] && def[i].t && def[i].t !== SITE) { label = def[i].t; break; }
       }
-      /* 分段按钮组：整组作为一个「段」挂进去，组内每个按钮自带样式 */
-      if (segs[j].node) { host.appendChild(segs[j].node); continue; }
-
-      var last = j === segs.length - 1;
-      var n = document.createElement(last || !segs[j].href ? 'span' : 'a');
-      /* 面包屑里的链接同样挂在当前域下（独立域里点「题库」不该回主域） */
-      if (n.tagName === 'A') n.href = linkTo(segs[j].href);
-      if (last) n.className = 'cf-crumb__cur';
-      n.textContent = segs[j].t;
-      host.appendChild(n);
+      if (!label) { var t = docTitle(); label = t ? t.split(/[\s\-—|]/)[0] : SITE; }
     }
+    host.textContent = '';
+    var n = document.createElement('span');
+    n.className = 'cf-crumb__cur';
+    n.textContent = label;
+    host.appendChild(n);
+    /* 2026-12-04：左胶囊已集成进侧栏 —— 侧栏展开时 logo 右侧的名字
+       由写死的 "CatchFishOJ" 改成当前页面大标题（和上面同一个 label）。 */
+    var sideName = document.querySelector('.cf-side__brand .cf-side__name');
+    if (sideName) sideName.textContent = label;
   }
 
   /* ---------- 5. 清理「寄生」在页面内容里的侧栏副本 ----------
@@ -310,13 +348,26 @@
       }
     });
   }
-  /* ⚠ 必须用 canonPath()（规范路径）而不是 href ——
-     fixDomainLinks() 会给「管理域 / 控制面板」的 href 加上 /d/<域> 前缀，
-     而 curPath() 是**剥掉**前缀的，两边一比永远不等 → 这两项永远不亮。 */
+  /* 一个入口的**高亮前缀**。
+     默认取 canonPath()，即 href 剥掉 /d/<域> 前缀的规范路径。
+     ⚠ 不能读 href：fixDomainLinks() 会给「管理域 / 控制面板」的 href 加上域前缀，
+       而 curPath() 是**剥掉**前缀的，两边一比永远不等 → 这两项永远不亮。
+
+     默认值对 /p、/games 这些"一页一项"够用，但「主题」这个入口下面挂着三个路由
+     （/theme/store/user 广场、/theme/setting 设置、/theme/store/admin 管理），
+     只按 href 判的话进了设置页侧栏就不亮了，看着像坏掉。
+     → 服务端（index.ts 的 NAV 第 5 项）可以补一个 data-cf-match，
+       例如 data-cf-match="/theme" → /theme/* 全亮。
+     ⚠ 值必须也是**规范路径**：写成 /d/lmtoj/theme 就永远匹配不上。
+     ⚠ 前缀匹配天然有歧义（`/contest/<id>` 是 `/contest/<id>/problems` 的前缀，
+       当初比赛 tab 三个一起全亮就栽在这），所以只在"确实一个入口多页"时才给。 */
+  function navMatch(a) {
+    return a.getAttribute('data-cf-match') || canonPath(a);
+  }
   function markActive() {
     var path = curPath();
     each(document.querySelectorAll('.cf-si'), function (a) {
-      var p = canonPath(a);
+      var p = navMatch(a);
       a.classList.toggle('cf-si--on', p === '/' ? path === '/' : path.indexOf(p) === 0);
     });
   }

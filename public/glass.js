@@ -1,202 +1,191 @@
-/* CatchFish OJ · 液态玻璃渲染器 v2（WebGL）
+/* CatchFish OJ · 液态玻璃渲染器 v3.3 —— 「单画布 instanced」架构（20261129j）
+ *   ⚠ 20261129e = 首个可用版：修复 initGL 里 `tex is not defined`
+ *     （strict 模式下给未声明变量赋值 → initGL 抛错 → 玻璃从未启动过）。
+ *   v3.2 = 质感升级（后被推翻：自造的 tint/白纱/柔光层 = 用户说的"叠了一层光影"）。
+ *   v3.3 = 回到**纯 demo 数学**（自造层全部归零），并补齐 demo 的三个关键特征：
+ *     ① mipmap 雾化 —— ★ demo 玻璃内部的"磨砂"根本不是 shader 里的模糊，
+ *        而是 Three.js 默认 minFilter=LinearMipmapLinear + 自动生成 mipmap：
+ *        壁纸 2560px 采样到 ~1440px 时 GPU 自动切 mip1 → 内部天然发软。
+ *        v3.2 显式用 LINEAR（无 mipmap）→ 内部与背景严丝合缝 → 玻璃感消失。
+ *        现在优先用 WebGL2（NPOT 也能 generateMipmap），退化到 WebGL1 时
+ *        用半分辨率纹理近似同样的雾化。
+ *     ② 列表条目 / chip 也纳入玻璃 —— demo 里最像玻璃的是那排细长玻璃条
+ *        （44px 高、20px 折射带几乎占满整条 → 整条都在明显掰弯）；
+ *        OJ 对应物：.section__list__item / .group-list__item / .chip-list__item。
+ *     ③ demo 同款 1px 白包边 + 投影（outline 实现，跟随圆角，失败随类消失）。
+ *   ⚠ 20261129g = 修 collect() 去重：同一元素命中多个选择器会被重复画。
+ *   ⚠ 20261129h = 补 1px 包边；站点壁纸切到洛谷原图（tid1 背景已指向
+ *     cdn.luogu.com.cn 的 luogu4-bg-l.jpg —— 之前存的是同图的重度压缩 webp，
+ *     细线全糊，折射没东西可掰）。
+ *
+ * v3.1 新增（诊断版）：
+ *   · 右下角角标变成「状态指示器」：启动中 / 等壁纸 N/80 / 就绪（N FPS · M 块玻璃）/
+ *     停用（红色，直接报出原因，8 秒后撤走）—— 不用开 DevTools 就能看到玻璃死活；
+ *   · ?glassbg=<url> 强制指定壁纸（写 localStorage 跨页生效，?glassbg=0 清除），
+ *     并同步把页面背景换成同一张图 —— 匿名页面也能完整测试玻璃管线；
+ *   · __cfGlassState() 一把抓状态；boot/probe 全程 try/catch，任何异常都落到 fail。
  *
  * ============================ 这一版到底改了什么 ============================
  *
- * 上一版是我自己"看着像"攒出来的（边缘弯折 band=42 + 白纱 tint=.33 + 内部糊到 22px），
- * 用户的原话是「这不就是直接加了一层高光吗，没有一点液态的感觉，然后还很刺眼」。
- * 对的 —— 因为它跟真玻璃的光学没半点关系。
+ * v2 的架构是「每个玻璃元素里插一张 2D canvas」：一个共享 WebGL 上下文离屏渲染，
+ * 再 drawImage 拷贝进元素自己的画布。它有三笔 unavoidable 的开销：
  *
- * 这一版把 https://github.com/martin65536/liquid-glass-webgl （Kyant / AndroidLiquidGlass
- * 的 Web 移植）里真正在跑的那段 shader 搬了过来，逐行对齐：
+ *   ① 滚动时每个可见元素都要走一遍「GL 渲染 → drawImage 拷贝」，
+ *      N 个元素 = N 次 GL 调用 + N 次 2D 拷贝，还穿插着 canvas 样式写入，
+ *      读写交错 → 每帧强制 reflow；
+ *   ② 每个元素一张同尺寸的 2D 画布，显存和合成层开销随元素数线性涨；
+ *   ③ 长卡片要拆「视口窗口」算偏移，逻辑复杂且容易错位。
  *
- *   shaders/element.ts        → 折射主循环
- *   shaders/element-utils.ts  → circleMap / applyColorControls
- *   shaders/sdf.ts            → sdRoundedRect / gradSdRoundedRect
- *   renderer/methods-wallpaper.ts、catalog/constants.ts、build-scroll-container.ts
- *                             → 参数表
+ * v3 换成用户验收过的 demo（WebGL Liquid Glass · 终极对齐版）的架构：
  *
- * 从源码里读出来的「懒加载容器」卡片参数（build-scroll-container.ts）：
+ *   · 全屏只有 **一张** fixed 画布（pointer-events:none），挂在壁纸之上、
+ *     所有内容之下（z-index:-1，树序在 body::before 之后 → 恰好压住壁纸）；
+ *   · 所有玻璃元素是同一个 quad 的实例，每帧读一遍 getBoundingClientRect
+ *     （只读不写 → 一帧只有一次 layout），填进一个动态顶点缓冲；
+ *   · **每帧只发 1 次 draw call**，无论页面上有多少玻璃元素；
+ *   · 场景没变（无滚动/无动画/无换页）就整帧跳过重绘，
+ *     preserveDrawingBuffer:true 让上一帧留在屏上 —— 静止时 GPU 开销为零。
  *
- *     cornerRadius: 32        ← 大圆角
- *     refractionHeight: 16    ← 折射带只有 16px
- *     refractionAmount: -32   ← 位移 32px，**负号 = 向内取样**
- *     blurRadius: 0           ← 完全没有模糊
- *     surfaceColor: [0,0,0,0] ← 完全没有白底
- *     saturation: 1.5         ← 唯一的"染色"：把背景的彩度拉高 1.5 倍
+ * 这就是 demo 里那个「100 行列表 + 8 张卡片照样跑满 FPS」的秘密：
+ * 不是 shader 更快，是把 N 次绘制合成了一次，且把「每帧」变成了「仅在脏时」。
  *
- * 我上一版这几项分别是 42 / 18 / 白纱 .33 / 内部糊 22px —— 每一项都是反的。
+ * ============================ 折射数学（逐行对齐 demo） ============================
  *
- * ============================ 玻璃为什么"液态" ============================
+ * 片元着色器与 demo 的 fragmentShader 逐行一致（只加了 premultiply 和页面饱和度补偿）：
  *
- * 全部来自这一行（element.ts:421-451）：
+ *   · SDF 圆角矩形裁剪 + smoothstep(-1,0,d) 抗锯齿；
+ *   · 法线取「元素中心指向像素」的径向方向 p/len；
+ *   · 折射带 band=20px：edgeFactor = smoothstep(-band, 0, d)，
+ *     位移 = 法线 * edgeFactor * 16px（采样点向**外**拉 —— demo 原样）；
+ *   · background-size:cover 的还原公式 —— demo 修复过的那版：
+ *       screenAspect > texAspect → y 压缩 texAspect/screenAspect
+ *       否则                     → x 压缩 screenAspect/texAspect
+ *     推导过，与 body::before{size:cover; position:center} 逐像素一致；
+ *   · 贴边提亮 1.15、顶部高光 0.5、内缘光环 0.15 —— demo 原数值。
  *
- *     float d = circleMap(1.0 - (-sd) / uRefractionHeight) * uRefractionAmount;
- *     vec2  g = gradSdRoundedRect(...);        // SDF 的外法线
- *     vec2  p = screenCoord + d * g;           // 取样点
+ * 与 demo 的差异（都是本站必须的适配，不改观感）：
+ *   ① demo 用 Three.js r128（600KB+ CDN），v3 用原生 WebGL 手写 instanced
+ *      quad（每元素 4 顶点 + 共享索引），数学完全等价，加载零额外依赖；
+ *   ② demo 的壁纸是固定 1920×1080 的图；本站壁纸是 acrylic 插件挂到 body::before
+ *      的那张（带 Access-Control-Allow-Origin:*），启动时探测并按原图分辨率建纹理，
+ *      cover 映射在 shader 里按视口实时算 —— 换壁纸/换窗口都不用重建纹理；
+ *   ③ 页面背景自己带 filter: saturate(1.1)（acrylic），玻璃画的是原图，
+ *      不补偿的话卡片内部会显出一块偏色矩形（v2 踩过的坑，measurePageSat
+ *      原样保留，shader 里做同值补偿）；
+ *   ④ 小元素（按钮）的折射带按短边 35% 收缩，避免 24px 的按钮整块变成"边缘"；
+ *      大元素（≥57px 短边）用的就是 demo 的 20/16 原值。
  *
- * 其中 circleMap(x) = 1 - sqrt(1 - x*x)：它在 x=1 处陡、在 x=0 处平。
- * 代进 sd（内部为负，-sd = 离边的深度）后得到的是：
+ * ============================ 兼容契约（与 v2 一致，调用方无感） ============================
  *
- *     贴边(depth=0)   → circleMap(1)   = 1    → 位移拉满 32px
- *     带中(depth=h/2) → circleMap(0.5) = 0.134 → 才 4px
- *     带内沿(=h)      → circleMap(0)   = 0    → 不动
- *
- * 也就是说：**外面十几个像素几乎不动，所有形变全部挤在最贴边的一圈里**。
- * 这就是"厚玻璃边"的全部秘密 —— 一个又窄又陡的位移场。
- * 我上一版用 (1-t)² 铺满 42px，等距、平缓，摊成一大片渐变，所以只剩"糊"。
- *
- * 另外三条同样重要：
- *   ① 位移方向是**向内**（refractionAmount 是负数）——  边缘一圈映射的是"再往里一点"的
- *      内容，等效于贴边放了一个放大镜。所以我上一版以为"要把外面的东西拉进来"也是错的。
- *   ② refractionHeight 一旦被限住，位移量恒等于 -2×band（参考里 16/-32、12/-24 都是 2 倍），
- *      这个比例不能破，破了就变成"糊边"。
- *   ③ 没有任何高光、没有边框、没有白纱。玻璃的边之所以看得见，纯粹是因为背景被掰弯了。
- *
- * ============================ 背景从哪来 ============================
- *
- * 参考项目每帧把整个场景渲进 FBO，玻璃再去采样它后面的场景（还带 scrim / 场景模糊）。
- * 我们做不到 —— 那需要离屏重绘整个 DOM（上一版试过 html2canvas，伪元素渲染不出来，
- * 直接失败）。但本站有个先天优势：
- *
- *     body::before { background-image: var(--acrylic-wallpaper);
- *                    background-size: cover; position: fixed; inset: 0; z-index: -1 }
- *
- * 壁纸是**一张钉在视口上的图**，而且那个 CDN 带 Access-Control-Allow-Origin: *。
- * 于是直接把这张图按 cover 规则画成"视口大小的纹理"，就得到了与页面逐像素一致的背景，
- * 一次加载永不失效，也不用 198KB 的库。
- *
- * 代价：玻璃只折射壁纸，折射不到"壁纸之上的 DOM"（比如卡片上的按钮）。
- * 本站所有玻璃元素背后都只有壁纸（侧栏/顶栏位置由 margin/padding 让开了内容），
- * 所以这个近似在这里恰好成立。这一点写进 README 了。
- *
- * ⚠ 本站壁纸是接近纯白的低对比线稿图。真玻璃在纯白背景上本来就"没东西可掰"，
- *   所以这里的观感天然比彩色照片背景的 demo 含蓄 —— 详见 README「为什么你的看起来不一样」。
- *
- * ============================ 交付 / 性能 ============================
- * · 一个共享 WebGL 上下文（浏览器上限 ~16 个），逐元素渲染 → drawImage 到元素自己的 canvas。
- * · 只渲染「元素 ∩ 视口」那一段（长卡片不做整块）。
- * · 窗口在屏幕上的矩形没变就不重绘（壁纸 fixed ⇒ 屏幕同一矩形内容恒定）。
- * · alpha:true + SDF 做边缘裁剪与 AA（和参考一致），不用 CSS border-radius 去削画布。
+ *   · 选择器沿用 v2 的 KINDS：.cf-side / .cf-bar / .slideout-panel .section / 按钮；
+ *   · 主题开关照旧读 window.CfTheme{glassSide,glassBar,glassLocal}，每次 collect 重读；
+ *   · 照旧给元素加 .cf-glass / .cf-glass-on —— plan3.css 靠这两个类摘底色，
+ *     v3 不再往元素里插 canvas，mount 只加类；sweep 只摘类；
+ *   · 失败兜底照旧：html.cf-glass-fail + data-glass-fail="原因"，元素退回 CSS 白底；
+ *   · 调试钩子照旧：__cfGlassStats / __cfGlassKinds / __cfGlassTune /
+ *     __cfGlassTheme / __cfGlassWallpaper（语义不变，stats 字段略有增删）；
+ *   · FPS 角标（demo 同款）默认开启：localStorage['cf-glass-fps']='0' 或
+ *     URL 加 ?glassfps=0 可关。
  */
 (function () {
   'use strict';
 
+  /* 2026-12-04：防止同一页面里脚本被加载两遍。
+     /set_theme/dark 这类路由会 302 跳回首页，某些情况下浏览器/pjax 会把
+     跳转前后两份 HTML 都渲染，glass.js 因此执行两次：第二次的 cleanupOld()
+     会清掉第一次的 canvas，自己又卡在 boot 的壁纸等待循环 → ready:false、
+     玻璃整个失效（暗黑模式切过去"玻璃没启动"就是这个）。
+     用 window 标记挡住第二份实例；正常 pjax 换页不会重新下载脚本，不影响。 */
+  if (window.__cfGlassBooted) return;
+  window.__cfGlassBooted = true;
+
   /* ------------------------------------------------------------------ *
-   * 参数表 —— 直接对应参考项目的字段名
-   *   refMin/refMax  折射带宽度的下限/上限(px)，实际取 clamp(短边*0.055, refMin, refMax)
-   *                  ★ 参考项目里卡片是 refractionHeight=16 配 160px 高的卡片，
-   *                    等于短边的 10%。照搬到我们 588px 高的内容卡上只有 2.7%，
-   *                    实测 1× 下几乎看不见 —— 所以这里改成按短边自适应。
-   *   amt            |refractionAmount| / refractionHeight，参考恒为 2
-   *   sat            vibrancy：colorControls 的 saturation。
-   *                  ★ 卡片这类**内部要画满**的元素必须填字符串 'page' ——
-   *                    它会在启动时实测页面背景自己的 filter 值（本站是 saturate(1.1)）并用同值，
-   *                    这样内部重绘才和周围页面**逐像素一致**。见 measurePageSat()。
-   *                    写死数字（曾写死 1.5）会让内部比周围更艳 → 一块异色矩形。
-   *   bright         colorControls 的 brightness（参考默认 0；负值压暗 → 更不刺眼）
-   *   contrast       colorControls 的 contrast（参考默认 1）
-   *   surface        极淡的白纱 0..1。参考里卡片/按钮都是 0（全透），我们这里给 .05~.07 ——
-   *                  因为"内部重绘与页面逐像素一致"之后必须再**主动抬起一点**，
-   *                  否则中间和背景完全一样，看着就是个洞（用户原话：
-   *                  "中间部分就跟没有东西一样，而不是玻璃感"）。
-   *                  这个值上调到 .15 以上就会开始发乳白，别过。
-   *   frost          0 = 用原图，1 = 用 20px 重糊版（侧栏/顶栏要挡住背后内容时用）
-   *   radius         'css' 取元素实际计算出的圆角（保证 SDF 与 CSS 形状完全一致）
-   *   ca             色散开关（参考默认关：按钮/滚动容器都不开）
-   *   rimHi          45° 细边缘高光。参考 HighlightStyle.Default = White(alpha .5)，
-   *                  所以这里填的是**那个 0.5**。0 = 关。
-   *                  ★ 它是一条 0.5dp 的**细线**，亮度 ∝ |dot(法线, 45°)|，
-   *                    最亮在四角 —— 不是沿整圈均匀发亮的那种"一层高光"。
-   *   fade           最贴边 N px 内把位移收细，让玻璃边界与页面无缝衔接（0 = 关）
-   *   hole           1 = 内部不画（真透明），只画贴边那一圈折射带 + 高光线 ——
-   *                     看着就是"壁上开了个洞"，**没有玻璃的体量感**（用户否掉了）；
-   *                  0 = 内部整块画出来。现在全站都是 0，靠 inner/sheen 给出"实体感"。
-   *   inner          内壁倒角强度 0..1：贴边一段距离内微微压暗（玻璃厚度）。
-   *   innerW         倒角向内延伸多少 px 归零（默认 2.2×折射带，且不超过短边 35%）
-   *   tilt           倒角的方向性 0..1（默认 .75）。光在左上 → 右下内壁更厚更暗。
-   *                  0 就是四周对称（像一圈均匀的晕，不推荐）。
-   *   sheen          表面光泽 0..1：斜向柔光（左上亮、右下暗）。
-   *                  ★ 用**乘法**不是加白 —— 本站壁纸接近纯白，加白会被裁掉看不见。
+   * 参数表 —— 选择器与 v2 完全一致（站点覆盖不变）
+   *   key    对应主题开关 glassSide / glassBar / glassLocal
+   *   band   折射带宽度上限 px（demo: 20）；实际 = min(band, 短边*0.35)
+   *   off    位移上限 px（demo: 16）；实际 = band * off/bandK，保持 0.8 比例
    * ------------------------------------------------------------------ */
   var KINDS = [
-    /* 侧栏 / 顶栏。
-       ★ 2026-10-07（用户："顶栏只有边框有液态玻璃效果，中间不是透明的，目前还是模糊效果"）
-
-       之前顶栏是 frost:1 + hole:0 —— 内部采样 20px 重糊版纹理，所以中间是一层**模糊**。
-       那个模糊不是 CSS 的 backdrop-filter（.cf-glass 早把它干掉了），是 shader 里画的。
-
-       现在：frost:0 + hole:0 + sat:1。
-         · frost 0  → 中间不再模糊，画的是**未糊的原图**；
-         · sat   1  → 中间和它背后的壁纸逐像素一致（不是 1 的话会显出一条偏色的带子，
-                      实测 sat 1.5 时顶栏明显偏蓝）；
-         · hole  0  → 保留"中间要画一层"这个行为。
-       结果：静止时顶栏和背景**完全一样**（看着就是透明的），滚动时正文从它下面过，
-       顶栏显示的是壁纸 → 面包屑始终可读。这正是参考 demo 里滚动容器那档
-       （blurRadius 0、中间显示 backdrop 原样）在我们这套架构下能做到的等价物。
-
-       ⚠ 为什么顶栏不用 hole:1（真·全透）：试过。body 下面滚动的正文会直接穿过顶栏，
-         "错误示例" 这种大标题会和面包屑叠在一起，没法看。
-         想要那种效果就把下面的 hole 改成 1（一行）。 */
-    { key: 'side', sel: '.cf-side', refMin: 12, refMax: 14, amt: 2, sat: 'page', bright: 0,
-      contrast: 1, surface: .07, frost: 0, radius: 'css', ca: 0, rimHi: .5, fade: 0,
-      rimBlur: 1, hole: 0, inner: .70, sheen: .80 },
-    { key: 'bar', sel: '.cf-bar', refMin: 12, refMax: 14, amt: 2, sat: 'page', bright: 0,
-      contrast: 1, surface: .07, frost: 0, radius: 'css', ca: 0, rimHi: .5, fade: 0,
-      rimBlur: 1, hole: 0, inner: .70, sheen: .80 },
-
-    /* 卡片 = 参考项目里的「懒加载容器」玻璃板（catalog/build-scroll-container.ts）：
-         cornerRadius 32 / refractionHeight 16 / refractionAmount -32 / blurRadius 0
-         / surfaceColor [0,0,0,0] / saturation 1.5 / highlight DEFAULT / shadow DEFAULT
-
-       ★ 与参考的两处差异（都是**必须**的，不是调参口味）
-
-       ① surface 照着参考留 0，但**内部挖空**（hole:1）。
-          参考的玻璃是整面墙，内部画成"折射后的壁纸"和页面背景毫无区别；
-          我们的卡片是浮在壁纸上的小块，整块画出来就是"一张贴上去的图" ——
-          内部挖空之后，卡片区域显示的是浏览器合成的真实页面，
-          玻璃只剩下贴边那一圈折射带 + 一条高光线。
-
-       ② 想完全按参考原样（内部也画满、sat 1.5 生效），把 hole 改成 0 即可。 */
-    { key: 'card', sel: '.slideout-panel .section', refMin: 16, refMax: 32, amt: 2, sat: 'page',
-      bright: 0, contrast: 1, surface: .07, frost: 0, radius: 'css', ca: 0, rimHi: .5, fade: 0,
-      rimBlur: 1, hole: 0, inner: .70, sheen: .80 },
-
-    /* 按钮 = 参考项目里的玻璃药丸（catalog/constants.ts GLASS_PARAMS）：原样照搬
-         refractionHeight 12 / refractionAmount -24 / blurRadius 2 / saturation 1.5
-         / surfaceColor [0,0,0,0] / highlight DEFAULT / shadow DEFAULT
-       refMin=refMax=12 就是"不要自适应、就用参考的 12px"。
-       另外参考的按钮分 transparent / surface(白0.3) / tinted 三种，这里是 transparent 那档。 */
-    { key: 'btn', sel: '.slideout-panel .btn', refMin: 12, refMax: 12, amt: 2, sat: 'page',
-      bright: 0, contrast: 1, surface: .05, frost: 0, radius: 'css', ca: 0, rimHi: .5, fade: 0,
-      rimBlur: 1, hole: 0, inner: .50, sheen: .50 },
-    { key: 'btn', sel: '.slideout-panel button.btn', refMin: 12, refMax: 12, amt: 2, sat: 'page',
-      bright: 0, contrast: 1, surface: .05, frost: 0, radius: 'css', ca: 0, rimHi: .5, fade: 0,
-      rimBlur: 1, hole: 0, inner: .50, sheen: .50 },
-    { key: 'btn', sel: '.slideout-panel .button', refMin: 12, refMax: 12, amt: 2, sat: 'page',
-      bright: 0, contrast: 1, surface: .05, frost: 0, radius: 'css', ca: 0, rimHi: .5, fade: 0,
-      rimBlur: 1, hole: 0, inner: .50, sheen: .50 },
+    { key: 'side', sel: '.cf-side',               band: 20, off: 16 },
+    { key: 'bar',  sel: '.cf-bar',                band: 20, off: 16 },
+    /* 2026-12-04：顶栏拆成左右两个胶囊，右胶囊（域切换+用户菜单）也要玻璃 */
+    { key: 'bar',  sel: '.nav__list--secondary',  band: 20, off: 16 },
+    { key: 'card', sel: '.slideout-panel .section, .slideout-panel .st-panel', band: 22, off: 16 },
+    { key: 'btn',  sel: '.slideout-panel .btn',      band: 20, off: 16 },
+    { key: 'btn',  sel: '.slideout-panel button.btn', band: 20, off: 16 },
+    { key: 'btn',  sel: '.slideout-panel .button',   band: 20, off: 16 },
+    /* Add-on buttons use several class conventions; route native buttons and button-like links through the same glass renderer. */
+    { key: 'btn',  sel: '.slideout-panel button, .slideout-panel a[class*="btn"], .slideout-panel a[class*="button"]', band: 20, off: 16 },
+    /* ⚠ 20261129l：不再把 .section__list__item / .group-list__item /
+       .chip-list__item 当成独立玻璃块。用户明确要求：比赛列表这种卡片
+       只要"外围一圈"折射即可，里面每一场不要各自再套一块玻璃
+       （之前每行各折射一次，观感过碎）。 */
   ];
 
+  var KIND_FLAG = { side: 'glassSide', bar: 'glassBar', card: 'glassLocal', btn: 'glassLocal' };
+  var NARROW_SKIP = { side: 1, bar: 1 };
+
+  /* 空元素跳过（v2 的教训：<input type=submit> 插画布不报错也不渲染，
+     反而被 .cf-glass-on 摘了底色 → 按钮整个消失。v3 不插画布，
+     但按钮这类空元素同样不该吃玻璃 —— 继续跳过，保留 plan3.css 的基础描边。 */
+  var VOID = { INPUT: 1, SELECT: 1, TEXTAREA: 1, IMG: 1, BR: 1, HR: 1 };
+
   var MARK = 'cf-glass';
-  var CV = 'cf-glass__cv';
+  var MARK_ON = 'cf-glass-on';
   var FALLBACK = 'cf-glass-fail';
+  var CANVAS_ID = 'cf-glass-canvas';
+  var FPS_ID = 'cf-glass-fps';
+  var MAX_INSTANCES = 512;          /* 顶点缓冲按此数预留（4 顶点 × 9 float） */
+  var FLOATS_PER_VERT = 9;
 
-  /* 渲染分辨率系数。
-     ★ 必须是 1 以上：玻璃的**内部**画的就是壁纸本身（彩度 = 页面实测值 1.1），
-       如果按 0.7 渲染再放大，卡片内部会比周围页面糊 —— 那就又变回"一层模糊"了。
-       参考项目的 Settings 里也能调 DPR，这里跟设备 DPR 走，上限 1.5 防爆。 */
-  var SCALE = 1;
-  var MAX_SCALE = 1.5;
+  /* ---- demo 的验收常数 ---- */
+  var BAND = 20.0;                  /* 折射带宽度 px */
+  var OFFSET = 16.0;                /* 最大位移 px */
+  var EDGE_BRIGHTEN = 1.10;         /* 贴边提亮（原 1.15，用户反馈边缘过亮 → 略降） */
+  var TOP_HI = 0.40;                /* 顶部高光强度（原 0.5 → 略降） */
+  var GLOW = 0.10;                  /* 内缘光环强度（原 0.15 → 略降） */
+  var MAX_DPR = 2;                  /* demo: Math.min(devicePixelRatio, 2) */
 
-  var glCanvas, gl, uni, prog;
-  var rawTex, rimTex, frostTex;         /* 原图 / 4px 微糊 / 20px 重糊 */
-  var texW = 0, texH = 0, glW = 0, glH = 0;
-  var DOCMODE = false;                  /* 壁纸不是 fixed 时改走文档坐标 */
-  var targets = [];
+  /* ---- 玻璃体感层（v3.2）----
+     demo 的观感一半来自那张高对比照片；本站壁纸是淡彩线稿，
+     纯 demo 参数（内部=原图、白高光贴在白底上）等于隐形。
+     这五层让玻璃在浅色壁纸上"是一块东西"而不是一个洞，
+     全部走 uniform，__cfGlassPreset('demo') 可一键还原纯 demo。 */
+  /* ---- 质感参数：默认 = **纯 demo**（用户验收过的原版数学）----
+     demo 的观感来自「折射 + 亮边 + CSS 包边」，没有任何白纱/压暗/柔光叠加 ——
+     那些自造层在浅色壁纸上就变成"叠了一层光影"，正是被否掉的原因。
+     所以默认全部归零；需要加"玻璃体感"时用 __cfGlassPreset('light'|'strong')。 */
+  var TUNE = {
+    auto: false,      /* true = 按壁纸亮度/对比度自动校准（会加自造层，默认关） */
+    surface: 0,       /* 内部白纱 */
+    tint: 0,          /* 内部压暗 */
+    sheen: 0,         /* 斜向柔光 */
+    inner: 0,         /* 内壁倒角 */
+    edgeLight: 0,     /* 折射带不对称受光 */
+    vibrancy: 1,      /* 提艳 */
+    rim: 0,           /* 全周亮边（demo 没有，靠 CSS 包边 + 贴边提亮） */
+    ca: 0,            /* 色散 */
+    frost: 0,         /* 雾化混合比：默认 0 = 玻璃内部就是清晰原图（demo 洛谷版无雾化）；
+                         之前 0.22 把线稿糊成灰蒙蒙，正是"和效果图不符"的元凶 */
+    bandScale: 1.0,   /* 折射带放大倍数 */
+    offScale: 1.0,    /* 位移放大倍数 */
+  };
+
+  var canvas, gl, prog, uni, tex, frostTex;
+  var vbo, ibo, iboLen = 0;
+  var verts = null;                 /* 动态顶点数据 Float32Array */
+  var targets = [];                 /* { el, kind, rect, radius, band, off, visible } */
+  var liveCount = 0;
   var ready = false;
-  /* 页面背景自己施加的滤镜强度 —— 我们的重绘必须复刻它。
-     见 measurePageSat()：不一致的话，hole=0 的内部会显出一块颜色不同的矩形。 */
-  var PAGE_SAT = 1;
+  var dirty = true;
+  var DOCMODE = false;              /* 壁纸不是 fixed 时的近似滚动补偿 */
+  var PAGE_SAT = 1;                 /* 页面背景自己的 saturate()，shader 里补偿 */
+  var dpr = 1;
+  var lastW = 0, lastH = 0;
+  var wpImg = null;
+  var stats = { draws: 0, targets: 0, live: 0, fps: 0 };
+  var fps = { el: null, frames: 0, last: 0, show: true };
+  var mo = null;
 
   function log() {
     if (window.console && console.debug) {
@@ -208,15 +197,53 @@
              h: document.documentElement.clientHeight || window.innerHeight };
   }
 
-  /* ---------------- 1. 找壁纸 ----------------
-     ⚠ 必须能"等"。本站壁纸是 acrylic 插件**页面加载后**用 JS 挂到 body::before 上的，
-     而本脚本是服务端注入的 <script>，DOMContentLoaded 就跑完了 —— 那一刻壁纸还不存在。
-     线上第一次部署就死在这一步（data-glass-fail="no wallpaper"）。 */
+  /* ---------------- 1. 找壁纸（v2 原样保留） ----------------
+     壁纸是 acrylic 插件**页面加载后**挂到 body::before 上的，
+     本脚本是服务端注入的 <script>，DOMContentLoaded 那一刻它还不存在 —— 必须能等。
+
+     调试/演示用覆盖：URL 带 ?glassbg=<url> 时强制用它当壁纸（并写进 localStorage
+     跨页生效，?glassbg=0 清除）；localStorage['cf-glass-bg'] 里存着的值同样生效。
+     覆盖生效时 start() 会把页面背景也换成同一张图，保证玻璃采样和页面显示一致。 */
+  var BG_LS = 'cf-glass-bg';
+  function bgOverride() {
+    var m = /[?&]glassbg=([^&]+)/.exec(location.search);
+    if (m) {
+      var v = '';
+      try { v = decodeURIComponent(m[1]); } catch (e) { v = m[1]; }
+      try {
+        if (!v || v === '0') localStorage.removeItem(BG_LS);
+        else localStorage.setItem(BG_LS, v);
+      } catch (e) {}
+      return (v && v !== '0') ? v : null;
+    }
+    try { return localStorage.getItem(BG_LS) || null; } catch (e) { return null; }
+  }
+  function injectBgStyle(url) {
+    var id = 'cf-glass-bg-style';
+    var st = document.getElementById(id);
+    if (!st) { st = document.createElement('style'); st.id = id; document.head.appendChild(st); }
+    var u = String(url).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+    /* 2026-12-04：壁纸挂 html（根元素），不能挂 body ——
+       body 自身背景会盖住 body 内 z-index:-1 的玻璃 canvas（画了但看不见）。
+       根元素背景才是画布背景，在负 z-index 后代之下。 */
+    st.textContent =
+      'html{background-image:url("' + u + '")!important;' +
+      'background-size:cover!important;background-position:center center!important;' +
+      'background-repeat:no-repeat!important;background-attachment:fixed!important}' +
+      'body{background-image:none!important}';
+  }
   function wallpaper() {
+    var ov = bgOverride();
+    if (ov) return { url: ov, fixed: true };
     var probes = [
-      [document.body, '::before'], [document.documentElement, '::before'],
+      /* 2026-12-04：theme 插件现在把壁纸挂在 **html（根元素）** 上 ——
+         根元素背景是画布背景，绘制在所有负 z-index 后代之下，玻璃 canvas
+         （body 内 z-index:-1）才能压在壁纸之上。之前壁纸挂 body，body 自身
+         背景会盖住负 z-index 的 canvas → 玻璃画了但整块不可见。
+         所以探测顺序：先 html，再 html::before，再 body 系列。 */
+      [document.documentElement, null], [document.documentElement, '::before'],
+      [document.body, '::before'], [document.body, null],
       [document.body, '::after'], [document.documentElement, '::after'],
-      [document.body, null], [document.documentElement, null],
     ];
     for (var i = 0; i < probes.length; i++) {
       var s;
@@ -224,9 +251,6 @@
       if (!s || !s.backgroundImage || s.backgroundImage === 'none') continue;
       var m = s.backgroundImage.match(/url\((['"]?)(.*?)\1\)/);
       if (m && m[2] && m[2].indexOf('data:') !== 0) {
-        /* 「这层背景是不是钉在视口上的」：
-           要么 background-attachment:fixed，要么承载它的伪元素本身 fixed
-           （本站是后者：body::before{position:fixed; inset:0; size:cover}）。 */
         var fixed = /fixed/.test(s.backgroundAttachment || '') || /fixed/.test(s.position || '');
         return { url: m[2], fixed: fixed };
       }
@@ -241,11 +265,8 @@
     return null;
   }
 
-  /* 页面背景被施加了什么滤镜？我们的重绘是"原始壁纸 + 自己的 colorControls"，
-     而页面是"原始壁纸 + CSS filter"。两者不一致 → 内部画出来就是一块异色矩形。
-     ★ 这就是用户最早说"每个卡片的底都是一张新图片"的病根（当时我写死 sat 1.5，
-       页面实际是 saturate(1.1)）。现在改成启动时实测，从此不会跑偏。
-     实测（2026-10-07）：--acrylic-blur: 0px / --acrylic-saturate: 1.1。 */
+  /* 页面背景自己的滤镜强度。v3 画的是原始壁纸像素，页面显示的是
+     saturate(1.1) 之后的 —— 不补偿就会出现"卡片内部是一块异色矩形"。 */
   function measurePageSat() {
     try {
       var f = getComputedStyle(document.body, '::before').filter || '';
@@ -253,7 +274,7 @@
       if (m) PAGE_SAT = parseFloat(m[1]) || 1;
       var b = f.match(/blur\(\s*([\d.]+)px/);
       if (b && parseFloat(b[1]) >= 0.5) {
-        log('⚠ 页面背景带 blur(' + b[1] + 'px)：内部重绘没有复刻它，hole=0 时会略有差别');
+        log('⚠ 页面背景带 blur(' + b[1] + 'px)：玻璃不做模糊补偿，观感会略有差异');
       }
     } catch (e) { /* 拿不到就退回默认 1 */ }
     return PAGE_SAT;
@@ -262,261 +283,212 @@
   function loadImage(url) {
     return new Promise(function (res, rej) {
       var im = new Image();
-      im.crossOrigin = 'anonymous';
-      im.onload = function () { res(im); };
-      im.onerror = function () { rej(new Error('wallpaper load failed')); };
+      /* 2026-12-04：同域壁纸（本站 /theme/bg/N → 302 /storage）绝对不能设
+         crossOrigin='anonymous'。那张图响应链没有 CORS 头，设了之后 Chrome/Edge
+         会出现"数据已到(naturalWidth>0)但 complete=false、onload 永不触发"的
+         挂起状态 → start() 卡在 loadImage().then()，ready 永远 false，玻璃整个
+         不启动（切到 theme--dark / 内链壁纸主题时就是这个问题）。
+         同域图本来就能直接当 WebGL 纹理，不需要 CORS；只有跨源外链才设。 */
+      var sameOrigin = false;
+      try {
+        var u = new URL(url, location.href);
+        sameOrigin = u.origin === location.origin;
+      } catch (e) {
+        sameOrigin = /^(https?:)?\/\//.test(url) ? false : true;  /* 相对路径视为同域 */
+      }
+      if (!sameOrigin) im.crossOrigin = 'anonymous';
+      var settled = false;
+      im.onload = function () { if (!settled) { settled = true; res(im); } };
+      im.onerror = function () { if (!settled) { settled = true; rej(new Error('wallpaper load failed')); } };
       im.src = url;
+      /* 兜底：万一同域图也因奇怪的重定向挂起，数据已到就直接用 */
+      setTimeout(function () {
+        if (!settled && im.naturalWidth > 0) { settled = true; res(im); }
+      }, 1500);
     });
   }
 
-  /* 按 cover 规则把图铺满 —— 与 body::before 的显示结果一致 */
-  function drawCover(c, img, w, h, zoom) {
-    var s = Math.max(w / img.naturalWidth, h / img.naturalHeight) * (zoom || 1);
-    var dw = img.naturalWidth * s, dh = img.naturalHeight * s;
-    c.drawImage(img, (w - dw) / 2, (h - dh) / 2, dw, dh);
+  /* ---------------- 2. 主题开关 / 环境（v2 原样保留） ---------------- */
+  function kindOn(kind) {
+    var t = window.CfTheme;
+    if (!t) return true;
+    var f = KIND_FLAG[kind];
+    if (!f) return true;
+    return t[f] !== false;
+  }
+  function isNarrow() {
+    return !!(window.matchMedia && window.matchMedia('(max-width: 600px)').matches);
+  }
+  /* 元素真实圆角 —— SDF 形状必须和 CSS 画出来的形状一致。
+     按钮的 999px 会被 min(短边/2) 收成胶囊，与 demo 读 getComputedStyle 的做法一致。 */
+  function cssRadius(el) {
+    var s = getComputedStyle(el);
+    var r = 0;
+    ['borderTopLeftRadius', 'borderTopRightRadius', 'borderBottomRightRadius', 'borderBottomLeftRadius']
+      .forEach(function (k) { r = Math.max(r, parseFloat(s[k]) || 0); });
+    return r;
   }
 
-  /* ---------------- 2. WebGL ---------------- */
+  /* ---------------- 3. WebGL ---------------- */
   var VS = [
-    'attribute vec2 aPos;',
+    'attribute vec2 aWorld;',    /* 元素角点，视口中心为原点，y 向上，CSS px（demo 同） */
+    'attribute vec2 aUv;',       /* 元素内 0..1，v=1 在顶部 */
+    'attribute vec2 aSize;',     /* 元素 CSS 尺寸 */
+    'attribute vec3 aParams;',   /* x: 圆角, y: 折射带, z: 位移 */
+    'uniform vec2 uResolution;', /* 视口 CSS px */
+    'uniform vec2 uScroll;',     /* DOCMODE 才非零：滚动补偿 */
     'varying vec2 vUv;',
-    'void main(){ vUv = aPos * 0.5 + 0.5; gl_Position = vec4(aPos, 0.0, 1.0); }',
+    'varying vec2 vSize;',
+    'varying vec2 vScreenUv;',
+    'varying vec3 vParams;',
+    'void main(){',
+    '  vUv = aUv;',
+    '  vSize = aSize;',
+    '  vParams = aParams;',
+    /* 与 demo 的 vScreenUv 完全一致：屏幕坐标（左上原点）归一化到 0..1 */
+    '  vScreenUv = vec2(aWorld.x / uResolution.x + 0.5, -aWorld.y / uResolution.y + 0.5) + uScroll / uResolution;',
+    '  gl_Position = vec4(aWorld.x / uResolution.x * 2.0, aWorld.y / uResolution.y * 2.0, 0.0, 1.0);',
+    '}',
   ].join('\n');
 
-  /* 片元着色器 —— 参考项目 element.ts 主循环 + element-utils.ts + sdf.ts 的移植。
-     唯一的改写是把 uniform 换成我们这套（没有旋转、没有 FBO、没有 per-element pass），
-     数学部分逐行保持原样，注释里标了对应关系。 */
   var FS = [
+    /* 部分老移动 GPU 的片元着色器不支持 highp —— 编译失败会直接 fail 兜底，
+       这里做个标准回退，能上 highp 就上 */
+    '#ifdef GL_FRAGMENT_PRECISION_HIGH',
     'precision highp float;',
+    '#else',
+    'precision mediump float;',
+    '#endif',
+    'uniform sampler2D uTex;',
+    'uniform sampler2D uFrostTex;',   /* 半分辨率雾化版（显式雾化，与屏幕无关） */
+    'uniform vec2 uResolution;',
+    'uniform vec2 uTexResolution;',
+    'uniform float uSat;',        /* 页面 saturate() 补偿 */
+    'uniform float uVibrancy;',   /* 玻璃额外提艳（乘在 uSat 上） */
+    'uniform float uBrighten;',   /* demo: 1.15 */
+    'uniform float uTopHi;',      /* demo: 0.5 */
+    'uniform float uGlow;',       /* demo: 0.15 */
+    'uniform float uSurface;',    /* 内部白纱 0..1 */
+    'uniform float uSheen;',      /* 斜向柔光 0..1 */
+    'uniform float uInner;',      /* 内壁倒角 0..1 */
+    'uniform float uRim;',        /* 全周细亮边 0..1 */
+    'uniform float uCA;',         /* 边缘色散强度（×位移量） */
+    'uniform float uTint;',       /* 内部压暗 0..1（浅色壁纸的存在感） */
+    'uniform float uEdgeLight;',  /* 折射带不对称受光（上亮下暗） */
+    'uniform float uFrost;',      /* 雾化混合比 0..1（显式雾化，不依赖 mipmap LOD） */
     'varying vec2 vUv;',
+    'varying vec2 vSize;',
+    'varying vec2 vScreenUv;',
+    'varying vec3 vParams;',
 
-    'uniform sampler2D uWall;',     /* 原图（cover 铺满视口） */
-    'uniform sampler2D uRimTex;',   /* 4px 微糊版（折射带用） */
-    'uniform sampler2D uFrostTex;', /* 20px 重糊版（侧栏/顶栏内部用） */
-    'uniform vec4  uRect;',        /* 元素在纹理里的归一化矩形 */
-    'uniform vec2  uSize;',        /* 元素完整 CSS 尺寸 */
-    'uniform vec4  uWin;',         /* 本次渲染的窗口（元素内的 x,y,w,h） */
-    'uniform float uRadius;',
-    'uniform float uRefH;',
-    'uniform float uRefAmt;',      /* 负数 = 向内取样 */
-    'uniform float uSat;',
-    'uniform float uBright;',
-    'uniform float uContr;',
-    'uniform float uSurface;',
-    'uniform float uFrost;',
-    'uniform float uCA;',
-    'uniform float uRimHi;',
-    'uniform float uFade;',
-    'uniform float uRimBlur;',
-    'uniform float uHole;',     /* 1 = 内部不画（真透明），只画边缘折射带；0 = 整块画出来 */
-    'uniform float uInner;',    /* 内壁倒角（玻璃"厚度"）强度 0..1 */
-    'uniform float uInnerW;',   /* 倒角向内延伸多少 px，再往里就归零 */
-    'uniform float uTilt;',     /* 倒角的方向性 0..1：0 = 四周对称，1 = 右下最厚 */
-    'uniform float uSheen;',    /* 表面光泽强度（斜向柔光）0..1 */
-    'uniform float uDbgUV;',    /* 1 = 直接把采样 uv 当颜色输出（排查采样坐标）*/
-
-    /* sdf.ts:39 sdRoundedRect */
-    'float sdRR(vec2 p, vec2 b, float r){',
+    /* demo: sdRoundedBox */
+    'float sdRoundedBox(vec2 p, vec2 b, float r) {',
     '  vec2 q = abs(p) - b + r;',
-    '  return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;',
+    '  return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;',
     '}',
 
-    /* sdf.ts:110 gradSdRoundedRect —— SDF 的梯度，指向形状外侧 */
-    'vec2 gradRR(vec2 p, vec2 b, float r){',
-    '  vec2 q = abs(p) - (b - vec2(r));',
-    '  if (q.x >= 0.0 || q.y >= 0.0) {',
-    '    vec2 v = max(q, vec2(0.0));',
-    '    float l = length(v);',
-    '    if (l < 1e-6) return vec2(0.0);',
-    '    return sign(p) * (v / l);',
-    '  }',
-    '  float gx = step(q.y, q.x);',
-    '  return sign(p) * vec2(gx, 1.0 - gx);',
+    /* CSS filter: saturate() 的矩阵（feColorMatrix 常数），补偿页面自己的滤镜 */
+    'vec3 satFix(vec3 c, float s) {',
+    '  float inv = 1.0 - s;',
+    '  return clamp(vec3(',
+    '    (0.213 * inv + s) * c.r + 0.715 * inv * c.g + 0.072 * inv * c.b,',
+    '    0.213 * inv * c.r + (0.715 * inv + s) * c.g + 0.072 * inv * c.b,',
+    '    0.213 * inv * c.r + 0.715 * inv * c.g + (0.072 * inv + s) * c.b), 0.0, 1.0);',
     '}',
 
-    /* element-utils.ts:82 circleMap —— 整个"液态"的核心：贴边陡、内部平 */
-    'float circleMap(float x){ return 1.0 - sqrt(max(0.0, 1.0 - x * x)); }',
-
-    /* element-utils.ts:504 applyColorControls —— ColorFilter.kt 的逐项移植。
-       (0.5 - contrast*0.5 + brightness)*255 再 /255，那个 255 对消掉了，这里直接写 t。 */
-    'vec3 colorControls(vec3 c, float brightness, float contrast, float saturation){',
-    '  float invSat = 1.0 - saturation;',
-    '  float kr = 0.213 * invSat, kg = 0.715 * invSat, kb = 0.072 * invSat;',
-    '  float t = 0.5 - contrast * 0.5 + brightness;',
-    '  float cs = contrast * saturation;',
-    '  vec3 o;',
-    '  o.r = (contrast * kr + cs) * c.r + contrast * kg * c.g + contrast * kb * c.b + t;',
-    '  o.g = contrast * kr * c.r + (contrast * kg + cs) * c.g + contrast * kb * c.b + t;',
-    '  o.b = contrast * kr * c.r + contrast * kg * c.g + (contrast * kb + cs) * c.b + t;',
-    '  return clamp(o, 0.0, 1.0);',
+    /* ==== demo 修复过的 cover 还原公式，抽成函数供色散多次采样 ==== */
+    'vec2 coverMap(vec2 uv) {',
+    '  float screenAspect = uResolution.x / uResolution.y;',
+    '  float texAspect = uTexResolution.x / uTexResolution.y;',
+    '  vec2 c = uv;',
+    '  if (screenAspect > texAspect) {',
+    '    float scale = texAspect / screenAspect;',
+    '    c.y = (c.y - 0.5) * scale + 0.5;',
+    '  } else {',
+    '    float scale = screenAspect / texAspect;',
+    '    c.x = (c.x - 0.5) * scale + 0.5;',
+    '  }',
+    '  return clamp(c, 0.001, 0.999);',
     '}',
 
-    /* 元素内 px → 纹理 uv */
-    'vec2 uvAt(vec2 p){ return uRect.xy + (p / uSize) * uRect.zw; }',
+    'void main() {',
+    '  vec2 p = (vUv - 0.5) * vSize;',
+    '  float d = sdRoundedBox(p, vSize * 0.5, vParams.x);',
+    '  float depth = max(-d, 0.0);',                       /* 距边的深度（内部为正） */
+    '  float alpha = 1.0 - smoothstep(-1.0, 0.0, d);',
+    '  if (alpha <= 0.0) discard;',
 
-    'void main(){',
-    /* 重建成"元素内 px"坐标：长卡片只渲染视口那一段，起点要加上窗口偏移。
+    '  float len = length(p);',
+    '  vec2 normal = len > 0.001 ? p / len : vec2(0.0);',
 
-       ★★ v 必须翻转（1.0 - vUv.y）—— 2026-10-07 修 ★★
-       推导：gl.viewport(0,0,W,H) 把内容画进 drawing buffer 的**底部** H 行；
-       而 WebGL 的 buffer 行 0 是"GL 的下边"、同时也是 canvas 作为图片时的**下边**。
-       所以 GL 渲染的那条带子，在图片坐标系里位于底部，且行序与 GL 一致 ——
-       `drawImage(glCanvas, 0, glCanvas.height - H, W, H, …)`（见文件末尾）拿到的
-       正是这条带子，顺序也没错。但结果是：
-           vUv.y = 1  ↔  元素内的**顶部**
-           vUv.y = 0  ↔  元素内的**底部**
-       也就是 vUv.y 是"从下往上"数的，与 GL 的 y 轴一致、跟页面坐标相反。
+    /* 折射（demo 原样，band/offset 参数化以适配小元素） */
+    '  float edgeFactor = smoothstep(-vParams.y, 0.0, d);',
+    '  vec2 offset = vec2(normal.x, -normal.y) * edgeFactor * vParams.z / uResolution;',
+    '  vec2 refractUv = vScreenUv + offset;',
 
-       不翻的后果（线上实测）：
-         · px.y 变成 2*oy + winH - localY —— 元素内坐标被**上下镜像**；
-         · SDF / 法线 / 位移都在这套镜像坐标里自洽，所以形状和"向内"方向看着没错，
-           但采样点落在了镜像位置上：**上边缘那条折射带取的是卡片上方的像素**；
-         · 卡片内部因为 hole=1 不画，看不出来；顶栏内部被 20px 的 frost 糊掉了，
-           也看不出来 —— 所以这个 bug 一直藏着，直到用户说
-           "边框和中间衔接不自然"。
-       判定方法：把 uDbgUV 打开，看 R 是否等于 x/1440、G 是否等于 y/900。
-       修之前 G 是 1.2 - y/900（反向），修之后应当正好是 y/900。 */
-    '  vec2 px = uWin.xy + vec2(vUv.x, 1.0 - vUv.y) * uWin.zw;',
-    '  vec2 hh = uSize * 0.5;',              /* half 是 GLSL 保留字，只能叫 hh */
-    '  vec2 c  = px - hh;',
-    '  float sd = sdRR(c, hh, uRadius);',
-    '  float depth = max(-sd, 0.0);',        /* 离边的深度（内部为正） */
-
-    /* ---- element.ts:414-451 透镜折射 ---- */
-    '  vec2  sp = px;',
-    '  float d  = 0.0;',
-    '  float rim = 0.0;',
-    /* gradRadius = min(radius*1.5, min(halfW, halfH))，与参考一致。
-       放在 if 外面算：边缘高光也要用它当法线。 */
-    '  vec2 g = gradRR(c, hh, min(uRadius * 1.5, min(hh.x, hh.y)));',
-    '  float lq = length(g);',
-    '  g = lq > 1e-6 ? g / lq : vec2(0.0);',
-    '  if (uRefH > 0.5 && depth < uRefH) {',
-    '    d = circleMap(1.0 - depth / uRefH) * uRefAmt;',
-    /* 最贴边 uFade px 内把位移收细 —— 不留这一手的话，玻璃最外一像素永远是
-       "位移拉满"的极端色，跟外面的页面之间会有一条硬边。 */
-    '    if (uFade > 0.0) d *= smoothstep(0.0, uFade, depth);',
-    '    sp = px + d * g;',
-    '    rim = 1.0 - depth / uRefH;',        /* 1 = 最贴边 */
-    '  }',
-
-    /* ---- 真透明（uHole）----
-       参考项目给的是 surfaceColor [0,0,0,0]，但它的玻璃是**整面墙**，
-       内部画成"折射后的壁纸"和页面背景看不出区别。
-       我们的卡片是浮在壁纸上的小块 —— 整块画出来就是"一张贴上去的图"。
-
-       所以这里把内部**挖空**：内部一个像素都不画，透明交给浏览器自己合成，
-       卡片区域显示的就是真实的页面内容。只保留贴边那一圈折射带。
-
-       两个权重分开衰减，挖空的接缝才是隐形的：
-         wColor —— 色彩处理（vibrancy / 白纱）在 t=0.45 就开始往 1 收，
-                   到 t=0.95 完全还原成原始颜色；
-         aIn    —— alpha 到 t=0.82 才开始收，t=1 归零。
-       这样 alpha 开始衰减时（t>0.82），位移 d 只剩不到 0.7px、色彩也已还原，
-       采样值 ≈ 卡片背后的真实像素 → 看不见任何边界。 */
-    '  float t = (uRefH > 0.5 && depth < uRefH) ? (depth / uRefH) : 1.0;',
-    /* ★ 挖空时才需要让色彩处理随 t 渐隐；不挖空（hole=0）时必须**全程生效**，
-       否则内部会退回"未处理的原始色"—— 页面背景是 saturate(1.1) 的，
-       原始色比它淡，于是又会出现一块颜色不一样的矩形（就是"贴图感"）。 */
-    '  float wColor = (uHole > 0.5) ? (1.0 - smoothstep(0.45, 0.95, t)) : 1.0;',
-    '  float aIn = (uHole > 0.5) ? (1.0 - smoothstep(0.82, 1.0, t)) : 1.0;',
-
-    '  vec2 uv = uvAt(sp);',
-    /* 诊断：把采样坐标直接当颜色输出。R = uv.x、G = uv.y（都可反算回像素位置）。
-       用它才能回答"图层里画出来的颜色，到底是从壁纸哪个位置取的"。 */
-    '  if (uDbgUV > 0.5) { gl_FragColor = vec4(uv, 0.0, 1.0); return; }',
-    /* 折射带里改用一个 4px 微糊版。原因：边缘是 2× 压缩，壁纸上的细线稿会被拉成
-       一条条硬彩边（实测粉色/蓝色竖条），微糊一下它就变成柔和的光色过渡。
-       真玻璃本来也有这么一点点扩散。主体（rw→0）仍用原图，保证内部绝对干净。 */
-    '  float rw = uRimBlur * smoothstep(0.0, 0.30, rim);',
-    '  vec3 col = texture2D(uWall, uv).rgb;',
-    '  if (rw > 0.01) col = mix(col, texture2D(uRimTex, uv).rgb, rw);',
-
-    /* ---- element.ts:458-516 色散：7 抽样的简化版（3 抽样，通道权重保留）。
-       强度 ∝ (cx·cy)/(hx·hy) —— 中线恒为 0、四角最大。这是"棱镜感"和"发出一圈彩光"
-       的分水岭：参考里也只在四角看得到色散。 ---- */
-    '  float di = (c.x * c.y) / max(hh.x * hh.y, 1e-4);',
-    '  if (uCA > 0.5 && abs(di) > 1e-3 && rw > 0.01) {',
-    '    vec2 du = ((d * g * di) / uSize) * uRect.zw * 0.6;',
-    '    vec3 cRed = mix(texture2D(uWall, uv - du).rgb, texture2D(uRimTex, uv - du).rgb, rw);',
-    '    vec3 cBlu = mix(texture2D(uWall, uv + du).rgb, texture2D(uRimTex, uv + du).rgb, rw);',
-    '    col = vec3(cRed.r, col.g, cBlu.b);',
-    '  }',
-
-    /* 侧栏/顶栏：内部改用重糊版（它们盖在内容上，需要挡住背后的东西）；
-       折射带仍然用 4px 微糊版，保持边缘锐利 —— 所以这里的作用范围要卡在 band 内侧。 */
+    /* 采样：锐利原图 + 显式雾化纹理按固定比例混合。
+       ★ 为什么不用 mipmap 的隐式 LOD：LOD = f(视口尺寸, devicePixelRatio, 纹理尺寸)，
+         同一份代码在 dpr=1 的预览和 dpr=1.5 的实机上雾化程度完全不同
+         （实机 canvas 缓冲放大 → 采样变锐；反之整块糊成灰白）。
+         显式混合 = 任何屏幕上一致，预览即所得。 */
+    '  vec3 color = texture2D(uTex, coverMap(refractUv)).rgb;',
     '  if (uFrost > 0.001) {',
-    '    vec3 f = texture2D(uFrostTex, uv).rgb;',
-    '    col = mix(col, f, uFrost * (1.0 - smoothstep(0.0, 0.5, rim)));',
+    '    color = mix(color, texture2D(uFrostTex, coverMap(refractUv)).rgb, uFrost);',
+    '  }',
+    /* 边缘色散：R/B 通道沿位移方向错开采样 —— 低对比壁纸上"透镜感"的最大来源 */
+    '  if (uCA > 0.001) {',
+    '    vec2 du = offset * uCA;',
+    '    color.r = texture2D(uTex, coverMap(refractUv - du)).r;',
+    '    color.b = texture2D(uTex, coverMap(refractUv + du)).b;',
     '  }',
 
-    /* ---- element.ts:406 vibrancy：这就是"玻璃里那层东西"的颜色来源。
-       挖空时按 wColor 渐隐，接缝才是隐形的。 ---- */
-    '  vec3 proc = colorControls(col, uBright, uContr, uSat);',
-    '  if (uSurface > 0.001) proc = mix(proc, vec3(1.0), uSurface);',
-    '  if (wColor < 0.999) col = mix(col, proc, wColor); else col = proc;',
+    /* 页面滤镜补偿 × 玻璃 vibrancy：玻璃整体比页面背景更艳一点，
+       这是 AndroidLiquidGlass 的 saturation 1.5 的角色 */
+    '  color = satFix(color, uSat * uVibrancy);',
 
-    /* ---- 玻璃"实体感"：内壁倒角 + 表面光泽 （2026-10-07 新增）
-       ★ 为什么需要它：用户说"只有边框有液态玻璃的感觉，中间部分就跟没有东西一样"。
-         根因是我上一版把内部挖空（hole=1）之后，**内部一个像素都不画** ——
-         等于在壁纸上开了个洞，只剩一圈边框，当然没有"一块玻璃"的体量感。
+    /* 贴边提亮（demo 原样） */
+    '  color = mix(color, color * uBrighten, edgeFactor);',
 
-       ★ 为什么不能简单地把内部"铺满一层"：那就是用户最早说的
-         "每个卡片的底都是一张新的图片"。铺满本身没问题（参考项目就是这么做的），
-         出问题的是**铺的东西和页面背景不一致**：
-           · 页面背景是 `blur(0) saturate(1.1)`，我这边写的是 sat 1.5 →
-             内部比周围更艳，立刻显出一块矩形；
-           · 再加 .30 的白纱 → 更白的一块矩形。
-         所以现在的做法是：**先把内部重绘调成和页面背景逐像素一致**（sat 取页面实测值、
-         frost 0、surface 0），**再往上叠"玻璃质感"**。
+    /* 折射带不对称受光：上缘亮、下缘暗 —— 玻璃板"有厚度"的直接信号 */
+    '  float lit = dot(normal, vec2(0.0, 1.0));',
+    '  color *= 1.0 + uEdgeLight * edgeFactor * lit;',
 
-       ★ 质感本身必须是**形状驱动的**，不能是平铺色：
-         · 内壁倒角（bevel）—— 贴边向内一段距离内微微压暗，模拟玻璃的厚度；
-           越靠边越暗、到 uInnerW 处归零。这一层让"边缘"变成"有厚度的边缘"。
-         · 内缘暗线（eLine）—— 紧贴高光线内侧再补一条更窄的暗环，
-           和高光线一起构成"亮-暗-亮"的三明治，这是玻璃切口的典型观感。
-         · 表面光泽（sheen）—— 一条斜向柔光，左上亮、右下暗，
-           模拟一块斜放的玻璃把光顶回来。它横跨整块，所以中间也有"东西"。
-         三者都由 SDF 的 depth / px 算出，永远贴着形状走 —— 换尺寸、换圆角都不会错位，
-         也不会像平铺色那样看出来是"一个贴上去的矩形"。 */
-    '  if (uInner > 0.001) {',
-    /* 高光线占最外 1.2px，暗线从 1.0px 开始起、约 5px 处收干净，两者不打架 */
-    '    float eLine = (1.0 - smoothstep(1.0, 5.0, depth)) * smoothstep(0.0, 1.0, depth);',
-    '    float bevel = 1.0 - smoothstep(0.0, max(uInnerW, 4.0), depth);',
-    /* ★ 方向性：光从左上来 → 右下方向的内壁"更厚、挡光更多"，左上更薄更透。
-       g 是向外的法线，和右下方向点乘即可分出"哪条边应该更暗"。
-       四周对称的倒角看着像一圈均匀的晕；加上方向性之后，一整块玻璃的受光关系才成立。 */
-    '    float side  = clamp(dot(g, normalize(vec2(0.45, 0.55))), -1.0, 1.0);',
-    '    float thick = bevel * (1.0 + uTilt * side);',
-    '    col *= 1.0 - uInner * (0.13 * eLine + 0.055 * thick);',
-    '  }',
-    '  if (uSheen > 0.001) {',
-    '    vec2 np = clamp(px / uSize, 0.0, 1.0);',
-    /* ★ 用**乘法**而不是加白色：本站壁纸本身就接近纯白，
-       加白色会被直接裁掉、完全看不见；乘法在纯白区域也能压出层次，
-       而且不会把背景的彩色线稿洗掉。 */
-    '    float sh = clamp(1.0 - (np.x * 0.45 + np.y * 0.55), 0.0, 1.0);',
-    '    col *= 1.0 + uSheen * (sh - 0.5) * 0.16;',
-    '  }',
+    /* ---- 内壁倒角（玻璃厚度）---- 倒角宽度 = min(2.2×折射带, 短边 35%)，
+       1~5px 处再补一条暗线，与外圈亮线构成"亮-暗-亮"三明治切口 ---- */
+    '  float innerW = min(vParams.y * 2.2, 0.35 * min(vSize.x, vSize.y));',
+    '  float eLine = (1.0 - smoothstep(1.0, 5.0, depth)) * smoothstep(0.0, 1.0, depth);',
+    '  float bevel = 1.0 - smoothstep(0.0, max(innerW, 4.0), depth);',
+    '  float side = clamp(dot(normal, normalize(vec2(0.45, 0.55))), -1.0, 1.0);',
+    '  color *= 1.0 - uInner * (0.10 * eLine + 0.05 * bevel * (1.0 + 0.75 * side));',
 
-    /* 边缘高光 —— element-utils.ts:454-486（DefaultHighlightShaderString）的移植：
-         intensity = pow(abs(dot(gradSdRoundedRect(...), vec2(cos45, sin45))), falloff)
-         亮度 += White(0.5) * intensity
-       注意 abs() —— 最亮处在"法线平行于 45° 轴"的位置（也就是四个角附近），
-       不是沿整圈均匀发亮。遮罩是 HighlightModifier 描出的 0.5dp 细线，
-       这里用"贴边 1.2px 内"近似那条 stroke。
+    /* ---- 内部白纱 + 轻微压暗（玻璃体感）：只在折射带以内起效，与边缘平滑衔接。
+       浅色壁纸上白纱几乎不可见（被白色裁剪），压暗才是存在感的主要来源 ——
+       这就是 Apple 浅色模式玻璃用暗 scrim 的原因。 ---- */
+    '  float innerW_ = 1.0 - edgeFactor;',
+    '  color = mix(color, vec3(1.0), uSurface * innerW_);',
+    '  color *= 1.0 - uTint * innerW_;',
 
-       ⚠ 上一版我用 rim*rim（整整一条折射带）做高光 —— 那才是"一层贴上去的高光"。
-       高光只应该是**一条细线**。 */
-    '  if (uRimHi > 0.001 && depth < 1.2) {',
-    '    float line  = 1.0 - smoothstep(0.0, 1.2, depth);',
-    '    float inten = abs(dot(g, vec2(0.70710678, 0.70710678)));',
-    '    col += vec3(uRimHi) * inten * line;',
-    '  }',
+    /* ---- 斜向柔光：左上亮右下暗（乘法，纯白区域也能压出层次）---- */
+    '  float sh = clamp(1.0 - (vUv.x * 0.45 + vUv.y * 0.55), 0.0, 1.0);',
+    '  color *= 1.0 + uSheen * (sh - 0.5) * 0.18;',
 
-    /* ---- element.ts:559-572 边缘 AA。coverage = aIn * edgeAA，预乘输出 ---- */
-    '  float a = aIn * (1.0 - smoothstep(-0.5, 0.5, sd));',
-    '  gl_FragColor = vec4(clamp(col, 0.0, 1.0) * a, a);',
+    /* 高光与边缘光（demo 原样） */
+    '  float topHighlight = smoothstep(2.0, 0.0, vSize.y * (1.0 - vUv.y)) * smoothstep(0.8, 1.0, vUv.y);',
+    /* 底边高光：demo 只给了顶部，但顶栏/卡片是"四边包边"的玻璃板，
+       只有顶边亮、底边暗会被看成"上下两层"。给底边补一条对称的高光，
+       强度略低于顶边（顶边受光更强），让四边 catch-light 连贯。 */
+    '  float bottomHighlight = smoothstep(2.0, 0.0, vSize.y * vUv.y) * smoothstep(0.8, 1.0, 1.0 - vUv.y);',
+    '  float innerGlow = smoothstep(-1.0, 0.0, d) * smoothstep(0.0, 2.0, -d);',
+    '  color += vec3(1.0) * topHighlight * uTopHi;',
+    '  color += vec3(1.0) * bottomHighlight * uTopHi * 0.72;',
+    '  color += vec3(1.0) * innerGlow * uGlow;',
+
+    /* 全周细亮边：贴边 1.2px 的 catch-light，玻璃切口的观感 */
+    '  float rimLine = 1.0 - smoothstep(0.0, 1.2, depth);',
+    '  color += vec3(1.0) * rimLine * uRim;',
+
+    /* premultiplied 输出：上下文按 premultipliedAlpha:true 建，边缘 AA 无白晕 */
+    '  gl_FragColor = vec4(color * alpha, alpha);',
     '}',
   ].join('\n');
 
@@ -531,13 +503,24 @@
   }
 
   function initGL() {
-    glCanvas = document.createElement('canvas');
-    /* ★ alpha:true + 预乘。这样边缘 AA 由 SDF 给（和参考一致），
-       画布不需要 CSS border-radius 也能有正确的圆角和柔边。 */
-    gl = glCanvas.getContext('webgl', {
-      alpha: true, premultipliedAlpha: true, antialias: false, depth: false, stencil: false,
-    }) || glCanvas.getContext('experimental-webgl');
+    /* ★ WebGL2 优先 —— 关键不是为了新特性，而是为了 **mipmap**：
+         Three.js 默认 minFilter=LinearMipmapLinear + 自动生成 mipmap。
+         壁纸 2560px 采样到 ~1440px（1.8 texel/px）时 GPU 自动切到 mip1（半分辨率），
+         于是"玻璃里的图案"整体被雾化 —— 这正是 demo 里那种磨砂玻璃质感的真正来源，
+         不是 shader 里的任何模糊。WebGL1 对 NPOT 纹理不能生成 mipmap，
+         所以优先 WebGL2；退化路径用半分辨率纹理近似同样的雾化。 */
+    var opts = {
+      alpha: true, premultipliedAlpha: true, antialias: false,
+      depth: false, stencil: false,
+      /* v3 会「脏才重绘」：合成器可能把 drawing buffer 清掉，
+         必须 preserve 才能省掉静止帧的重绘 */
+      preserveDrawingBuffer: true,
+    };
+    var g2 = null;
+    try { g2 = canvas.getContext('webgl2', opts); } catch (e) { g2 = null; }
+    gl = g2 || canvas.getContext('webgl', opts) || canvas.getContext('experimental-webgl');
     if (!gl) throw new Error('no webgl');
+    gl.__gl2 = !!g2;
 
     prog = gl.createProgram();
     gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS));
@@ -548,366 +531,246 @@
     }
     gl.useProgram(prog);
 
-    var buf = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
-    var loc = gl.getAttribLocation(prog, 'aPos');
-    gl.enableVertexAttribArray(loc);
-    gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
-
     uni = {};
-    ['uWall', 'uFrostTex', 'uRect', 'uSize', 'uWin', 'uRadius', 'uRefH', 'uRefAmt',
-     'uSat', 'uBright', 'uContr', 'uSurface', 'uFrost', 'uCA', 'uRimHi', 'uFade',
-     'uRimBlur', 'uHole', 'uInner', 'uInnerW', 'uTilt', 'uSheen', 'uDbgUV',
-     'uRimTex'
-    ].forEach(function (k) { uni[k] = gl.getUniformLocation(prog, k); });
+    ['uResolution', 'uScroll', 'uTex', 'uFrostTex', 'uTexResolution', 'uSat', 'uVibrancy',
+     'uBrighten', 'uTopHi', 'uGlow', 'uSurface', 'uSheen', 'uInner', 'uRim', 'uCA',
+     'uTint', 'uEdgeLight', 'uFrost']
+      .forEach(function (k) { uni[k] = gl.getUniformLocation(prog, k); });
 
-    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);   /* uv 的 y 从视口顶部往下 */
-    gl.uniform1i(uni.uWall, 0);
-    gl.uniform1i(uni.uRimTex, 1);
-    gl.uniform1i(uni.uFrostTex, 2);
+    /* 顶点布局：9 float/顶点 = aWorld(2) aUv(2) aSize(2) aParams(3) */
+    vbo = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    var STRIDE = FLOATS_PER_VERT * 4;
+    [['aWorld', 2, 0], ['aUv', 2, 8], ['aSize', 2, 16], ['aParams', 3, 24]]
+      .forEach(function (a) {
+        var loc = gl.getAttribLocation(prog, a[0]);
+        gl.enableVertexAttribArray(loc);
+        gl.vertexAttribPointer(loc, a[1], gl.FLOAT, false, STRIDE, a[2]);
+      });
 
-    rawTex = gl.createTexture();
-    rimTex = gl.createTexture();
-    frostTex = gl.createTexture();
-    [rawTex, rimTex, frostTex].forEach(function (t) {
-      gl.bindTexture(gl.TEXTURE_2D, t);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    });
-  }
-
-  /* 诊断钩子：把三张源画布留一份引用，方便对拍"玻璃到底采样到了什么"。
-        __cfGlassTex(1120, 470)  → { raw: [r,g,b], rim: [...], frost: [...] }
-     用途：把"玻璃画出来的颜色"和"页面背景的真实颜色"分开归因 ——
-     如果 raw 就已经不等于页面背景，那问题在纹理构建（解码 / cover 缩放），
-     而不是 shader 的采样位置。 */
-  var texDbg = {};
-  window.__cfGlassTex = function (x, y) {
-    var o = {};
-    ['raw', 'rim', 'frost'].forEach(function (k) {
-      var c = texDbg[k];
-      if (!c || !c.width) return;
-      try {
-        var d = c.getContext('2d').getImageData(x, y, 1, 1).data;
-        o[k] = [d[0], d[1], d[2]];
-      } catch (e) { o[k] = 'err'; }
-    });
-    return o;
-  };
-
-  /* ---------------- 3. 纹理 ----------------
-     fixed（本站）：壁纸钉在视口上，纹理就做「视口大小」。
-     document    ：壁纸跟着文档滚，纹理做「文档大小」，这时候滚动完全不用重绘。 */
-  function buildTextures(img) {
-    var v = vp();
-    if (v.w < 8 || v.h < 8) return false;
-    if (DOCMODE) {
-      var de = document.documentElement;
-      texW = Math.min(4096, Math.max(v.w, de.scrollWidth || v.w));
-      texH = Math.min(4096, Math.max(v.h, de.scrollHeight || v.h));
-    } else {
-      texW = v.w; texH = v.h;
+    /* 索引缓冲：每元素一个 quad [TL,TR,BR / TL,BR,BL]，一次性建满 MAX_INSTANCES */
+    var idx = new Uint16Array(MAX_INSTANCES * 6);
+    for (var i = 0; i < MAX_INSTANCES; i++) {
+      var b = i * 4, o = i * 6;
+      idx[o] = b; idx[o + 1] = b + 1; idx[o + 2] = b + 2;
+      idx[o + 3] = b; idx[o + 4] = b + 2; idx[o + 5] = b + 3;
     }
+    ibo = gl.createBuffer();
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx, gl.STATIC_DRAW);
+    iboLen = MAX_INSTANCES * 6;
 
-    var a = document.createElement('canvas');
-    a.width = texW; a.height = texH;
-    drawCover(a.getContext('2d'), img, texW, texH, 1);
+    gl.disable(gl.CULL_FACE);
+    gl.disable(gl.DEPTH_TEST);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);   /* premultiplied 合成 */
 
-    /* 微糊版（折射带专用）：4px 刚好把 2× 压缩出来的硬彩边化成柔和的光色过渡，
-       又不会让边缘显得"毛"。同样多画一圈，否则模糊会采样到画布外缘把边框压暗。 */
-    var r = document.createElement('canvas');
-    r.width = texW; r.height = texH;
-    var rc = r.getContext('2d');
-    try { rc.filter = 'blur(4px)'; } catch (e) {}
-    drawCover(rc, img, texW, texH, 1.02);
-    rc.filter = 'none';
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);  /* uv.y=0 = 图像顶部（demo flipY:false） */
+    gl.uniform1i(uni.uTex, 0);
+    gl.uniform1i(uni.uFrostTex, 1);
+    gl.uniform1f(uni.uSat, PAGE_SAT);
+    applyTuneUniforms();
 
-    /* 重糊版（侧栏/顶栏内部用） */
-    var b = document.createElement('canvas');
-    b.width = texW; b.height = texH;
-    var bc = b.getContext('2d');
-    try { bc.filter = 'blur(20px)'; } catch (e) {}
-    drawCover(bc, img, texW, texH, 1.08);
-    bc.filter = 'none';
+    tex = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
 
-    gl.bindTexture(gl.TEXTURE_2D, rawTex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, a);
-    gl.bindTexture(gl.TEXTURE_2D, rimTex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, r);
+    /* 雾化版纹理（unit 1）：半分辨率，任何屏幕尺寸下雾化程度一致 */
+    frostTex = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, frostTex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, b);
-    texDbg = { raw: a, rim: r, frost: b };
-    return true;
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    canvas.addEventListener('webglcontextlost', function (e) {
+      e.preventDefault();
+      fail('context lost');
+    });
   }
 
-  function ensureGL(w, h) {
-    if (glW >= w && glH >= h) return;
-    glW = Math.max(glW, w); glH = Math.max(glH, h);
-    glCanvas.width = glW; glCanvas.height = glH;
+  function uploadTexture() {
+    var w = wpImg.naturalWidth, h = wpImg.naturalHeight;
+    var src = wpImg;
+    /* 超过 GPU 纹理上限的图（4K/8K 壁纸）在部分 GPU 上 texImage2D 会静默失败，
+       玻璃采样到未初始化纹理 → 整块黑。先缩到上限内。 */
+    var max = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+    if (w > max || h > max) {
+      var s = Math.min(max / w, max / h);
+      var c = document.createElement('canvas');
+      c.width = Math.round(w * s); c.height = Math.round(h * s);
+      c.getContext('2d').drawImage(wpImg, 0, 0, c.width, c.height);
+      src = c; w = c.width; h = c.height;
+      log('⚠ 壁纸超过 GPU 纹理上限，已缩放到 ' + w + 'x' + h);
+    }
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
+    /* 原图分辨率进 shader，cover 映射在那里按视口现算 —— resize 不用重建 */
+    gl.uniform2f(uni.uTexResolution, w, h);
+
+    /* 雾化版：半分辨率纹理（等价 mip1 的柔度），在 shader 里按固定比例混合。
+       显式做 = 与视口尺寸 / devicePixelRatio 完全无关，预览即所得。 */
+    try {
+      var fc = document.createElement('canvas');
+      fc.width = Math.max(1, Math.round(w / 2));
+      fc.height = Math.max(1, Math.round(h / 2));
+      var fctx = fc.getContext('2d');
+      fctx.imageSmoothingEnabled = true;
+      fctx.imageSmoothingQuality = 'high';
+      fctx.drawImage(src, 0, 0, fc.width, fc.height);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, frostTex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, fc);
+      gl.activeTexture(gl.TEXTURE0);
+    } catch (e) { log('⚠ 雾化纹理构建失败'); }
+
+    autoCalibrate();
+    dirty = true;
   }
 
-  /* ---------------- 4. 目标 ----------------
-     ★★ 空元素（`<input>` / `<select>` / `<textarea>` / …）必须跳过 —— 2026-10-07 ★★
-     用户报「讨论区回复等按钮没有轮廓」，根因就在这里：
-
-       Hydro 的按钮有一大半是 `<input type="submit" class="rounded primary button">`
-       （登录按钮、讨论区的「回复 (Ctrl+Enter)」「取消」…）。它们能被 KINDS 的
-       `.slideout-panel .button` 选中，于是 mount() 会往它里面 insertBefore 一个 canvas ——
-       **不报错，但也不渲染**（空元素没有渲染内容的盒子，实测 canvas rect 0x0）。
-       而 mount() 同时会给它加 `.cf-glass` / `.cf-glass-on`，plan3.css 又把这两个类
-       的 background 摘成 transparent → 元素本身的白底没了、画布又画不出来，
-       按钮就整个"消失"了，只剩一颗悬空的字。
-
-     跳过之后，这些按钮保留 plan3.css 里那套**自带 1px 描边**的基础外观
-     （`.slideout-panel .btn / .button`），无论玻璃有没有跑起来都有轮廓。
-     同一套基础外观也是「页面没有壁纸 → 玻璃整体不启动」（比如 /login 的
-     immersive 布局）时的兜底。 */
-  var VOID = { INPUT: 1, SELECT: 1, TEXTAREA: 1, IMG: 1, BR: 1, HR: 1 };
-
-  /* ==================== 主题开关（theme 插件的 window.CfTheme）====================
-   *
-   * theme 插件在 </head> 前注入一行：
-   *   <script id="cf-theme-data">window.CfTheme={tid,name,glassSide,glassBar,glassLocal,bg}</script>
-   * 用户应用某个主题之后，这三个布尔值决定哪几类区域还上玻璃。映射关系：
-   *
-   *   glassSide  → kind 'side'   （.cf-side   左侧导航）
-   *   glassBar   → kind 'bar'    （.cf-bar    顶栏面包屑）
-   *   glassLocal → kind 'card' / 'btn'（内容区卡片 + 按钮，"局部"）
-   *
-   * ★ 没有 window.CfTheme（没装 theme 插件、或者当前用户没应用任何主题）→ 全部视为**开**，
-   *   线上表现与装这个插件之前逐像素一致。
-   * ★ 每次 collect() 都重新读，不做启动时快照：pjax 换页 / 主题切换之后跟着变。
-   * ★ 关掉的类不用额外清理 —— collect() 少产出目标之后，refreshList() 里的 sweep()
-   *   会把已挂载的 `.cf-glass` / `.cf-glass-on` 类去掉、画布删掉，
-   *   元素自然退回它自己的 CSS 底色（.cf-side 的 rgba(...,.55)、卡片的白纱等）。
-   *   代价是"关掉再打开"必须重新加载页面才会回来 —— 主题本来就是这样改的（表单提交整页跳转），
-   *   不影响使用。
-   * -------------------------------------------------------------------------- */
-  var KIND_FLAG = { side: 'glassSide', bar: 'glassBar', card: 'glassLocal', btn: 'glassLocal' };
-
-  function kindOn(kind) {
-    var t = window.CfTheme;
-    if (!t) return true;
-    var f = KIND_FLAG[kind];
-    if (!f) return true;
-    return t[f] !== false;
+  /* ---- 按壁纸亮度 + 对比度自动校准体感层 ----
+     暗色照片：白高光可见 → 贴近 demo 参数（白纱提亮，几乎不压暗）；
+     亮色壁纸：加白被裁剪 → 改用轻微压暗 + 更强的边缘对比（Apple 浅色模式玻璃思路）；
+     低对比（均匀图案）：折射位移加倍加大 —— 图案本身"掰了看不出来"，
+       只有用更大的位移和色散才能让边缘的弯曲肉眼可见。
+     中间亮度线性插值。用户手动 tune/preset 会关掉 auto。 */
+  function autoCalibrate() {
+    if (!TUNE.auto || !wpImg) return;
+    try {
+      var c = document.createElement('canvas');
+      c.width = 32; c.height = 32;
+      var ctx = c.getContext('2d');
+      ctx.drawImage(wpImg, 0, 0, 32, 32);
+      var d = ctx.getImageData(0, 0, 32, 32).data;
+      var n = d.length / 4;
+      var sum = 0, sum2 = 0;
+      for (var i = 0; i < n; i++) {
+        var L = (0.2126 * d[i * 4] + 0.7152 * d[i * 4 + 1] + 0.0722 * d[i * 4 + 2]) / 255;
+        sum += L; sum2 += L * L;
+      }
+      var mean = sum / n;
+      var sd = Math.sqrt(Math.max(0, sum2 / n - mean * mean));   /* 亮度标准差 = 对比度 */
+      var t = Math.max(0, Math.min(1, (mean - 0.55) / 0.30));    /* 0=暗壁纸 → 1=亮壁纸 */
+      var u = Math.max(0, Math.min(1, (0.13 - sd) / 0.09));      /* 0=高对比 → 1=均匀图案 */
+      var DARK = { surface: .10, tint: .02, sheen: .55, inner: .45, edgeLight: .25, vibrancy: 1.15, rim: .45, frost: .32 };
+      var BRIGHT = { surface: .05, tint: .15, sheen: 1.05, inner: .75, edgeLight: .50, vibrancy: 1.45, rim: .85, frost: .16 };
+      for (var k in DARK) TUNE[k] = DARK[k] + (BRIGHT[k] - DARK[k]) * t;
+      TUNE.ca = 0.20 + 0.20 * t + 0.25 * u * t;
+      TUNE.bandScale = 1 + 1.3 * u * t;
+      TUNE.offScale = 1 + 1.8 * u * t;
+      applyTuneUniforms();
+      /* 带宽/位移变了 → 所有元素的折射参数重算 */
+      for (var j = 0; j < targets.length; j++) {
+        if (targets[j].rect) refreshParams(targets[j], { w: targets[j].rect.w, h: targets[j].rect.h });
+      }
+      dirty = true;
+      log('auto-calibrate: L=' + mean.toFixed(2), 'sd=' + sd.toFixed(2),
+        '→ tint', TUNE.tint.toFixed(2), 'band×', TUNE.bandScale.toFixed(2), 'off×', TUNE.offScale.toFixed(2), 'ca', TUNE.ca.toFixed(2));
+    } catch (e) { /* 画布被污染等 → 保留当前 TUNE */ }
   }
 
-  /* ---------- 窄屏（≤600px）：只做「卡片 / 按钮」玻璃 ----------
-     ★★ 2026-10-11：手机上一开始是「整体退出」的 —— 因为 plan3.css 的配套样式
-        （`.cf-glass > canvas{position:absolute}` 等）原先全在 @media (min-width: 601px)
-        里，窄屏下画布会以 inline-block 掉进文档流，页面变成「一块玻璃 + 一块内容」。
-        现在 plan3.css 的 max-width 分支已经把这套样式补齐了，所以手机上也能玻璃化。
-
-     窄屏仍然**跳过 `side` / `bar`** —— 那两类元素（.cf-side / .cf-bar）在窄屏是
-     display:none 的（原生汉堡菜单接管导航），给不可见元素挂 canvas 纯属浪费。 */
-  function isNarrow() {
-    return !!(window.matchMedia && window.matchMedia('(max-width: 600px)').matches);
+  /* 暗色模式：玻璃板整体压暗。
+     暗色下 Hydro 的文字是浅色，而本站壁纸是亮的 —— 玻璃接管后卡片底色被摘掉、
+     直接透出亮壁纸 → 浅色字压在亮底上根本看不清（用户说"暗黑模式一坨"）。
+     uTint 压的是玻璃内部（远离折射带的部分），边缘折射亮边不受影响 ——
+     正好是暗色玻璃该有的样子：板面沉下去、边缘还亮着。
+     只在暗色模式生效，亮色保持纯 demo 观感（用户验收过的）。 */
+  function applySchemeTint() {
+    var scheme = (window.CfTheme && window.CfTheme.colorScheme) || 'light';
+    if (scheme === 'dark') {
+      if (!TUNE.schemeTintApplied) {
+        TUNE.schemeTintApplied = true;
+        TUNE.baseTint = TUNE.tint;
+        TUNE.tint = Math.max(TUNE.tint, 0.34);
+      }
+    } else if (TUNE.schemeTintApplied) {
+      TUNE.schemeTintApplied = false;
+      TUNE.tint = TUNE.baseTint || 0;
+    }
   }
-  var NARROW_SKIP = { side: 1, bar: 1 };
 
+  /* 把 TUNE（体感层）+ demo 常数推进 uniform。initGL 末尾和每次调参后都走这里。 */
+  function applyTuneUniforms() {
+    if (!gl || !prog || !uni) return;
+    applySchemeTint();
+    gl.useProgram(prog);
+    gl.uniform1f(uni.uVibrancy, TUNE.vibrancy);
+    gl.uniform1f(uni.uSurface, TUNE.surface);
+    gl.uniform1f(uni.uSheen, TUNE.sheen);
+    gl.uniform1f(uni.uInner, TUNE.inner);
+    gl.uniform1f(uni.uRim, TUNE.rim);
+    gl.uniform1f(uni.uCA, TUNE.ca);
+    gl.uniform1f(uni.uTint, TUNE.tint);
+    gl.uniform1f(uni.uEdgeLight, TUNE.edgeLight);
+    gl.uniform1f(uni.uFrost, TUNE.frost);
+    gl.uniform1f(uni.uBrighten, EDGE_BRIGHTEN);
+    gl.uniform1f(uni.uTopHi, TOP_HI);
+    gl.uniform1f(uni.uGlow, GLOW);
+    dirty = true;
+  }
+
+  /* ---------------- 4. 目标收集 ---------------- */
   function collect() {
     var found = [];
     var narrow = isNarrow();
+    /* 主题设置/广场这类"表单页"不参与玻璃：卡片透明后表单文字直接压在
+       壁纸上（浅蓝底 + 浅色字）根本看不清，可读性优先。 */
+    var formPage = /^\/theme\//.test(location.pathname);
+    /* pjax 从别的页面跳过来时，卡片上还留着 .cf-glass 类 → 会被摘掉底色变透明。
+       这里主动摘干净，让表单页回到不透明卡片。 */
+    if (formPage) {
+      Array.prototype.forEach.call(
+        document.querySelectorAll('.slideout-panel .section.cf-glass, .slideout-panel .btn.cf-glass, .slideout-panel button.cf-glass, .slideout-panel .button.cf-glass, .slideout-panel a[class*="btn"].cf-glass, .slideout-panel a[class*="button"].cf-glass'),
+        function (el) { el.classList.remove(MARK); el.classList.remove(MARK_ON); },
+      );
+    }
     KINDS.forEach(function (k) {
-      if (!kindOn(k.key)) return;      /* 主题里关掉了这一类 → 不产出目标（交给 sweep 清理） */
-      if (narrow && NARROW_SKIP[k.key]) return;   /* 窄屏：这两类不可见，不挂 */
+      if (!kindOn(k.key)) return;
+      if (narrow && NARROW_SKIP[k.key]) return;
+      if (formPage && k.key !== 'side' && k.key !== 'bar') return;
       Array.prototype.forEach.call(document.querySelectorAll(k.sel), function (el) {
         if (el.__cfGlass) { if (!el.__cfGlass.dead) found.push(el.__cfGlass); return; }
         if (VOID[el.tagName]) return;
         if (el.tagName === 'A' && el.classList.contains('cf-si')) return;
-        var t = { el: el, kind: k };
+        var t = { el: el, kind: k, rect: null, radius: -1, band: 0, off: 0, visible: false };
         el.__cfGlass = t;
         found.push(t);
       });
     });
-    return found;
+    /* ★ 去重：一个元素命中多个选择器（.btn 与 button.btn）时只留一份。
+       v2 是覆盖式重绘，重复目标无害；v3 是多实例叠加渲染，
+       重复目标 = 同一块玻璃画两遍 = 白纱/亮边/tint 全部翻倍（"就加了一层高光"的元凶之一）。 */
+    var out = [];
+    for (var i = 0; i < found.length; i++) {
+      if (out.indexOf(found[i]) < 0) out.push(found[i]);
+    }
+    if (out.length > MAX_INSTANCES) out.length = MAX_INSTANCES;
+    return out;
   }
 
-  /* 元素真实圆角 —— 用 CSS 算出来的值，保证 shader 的 SDF 和浏览器画的形状一致。
-     按钮那边 CSS 写的是 999px，会被后面的 min(..., 短边/2) 收成胶囊。 */
-  function cssRadius(el) {
-    var s = getComputedStyle(el);
-    var r = 0;
-    ['borderTopLeftRadius', 'borderTopRightRadius', 'borderBottomRightRadius', 'borderBottomLeftRadius']
-      .forEach(function (k) { r = Math.max(r, parseFloat(s[k]) || 0); });
-    return r;
-  }
-
+  /* v3 的 mount 只加类（plan3.css 靠类摘底色），不再往元素里插 canvas ——
+     元素的 DOM/定位完全不动，v2 那个 position:relative 也不需要了。 */
   function mount(t) {
     var el = t.el;
     if (!el.parentNode) return false;
-    if (getComputedStyle(el).display === 'none') return false;
-
-    /* 画布绝对定位在元素里，所以元素本身得是定位上下文。
-       注意不能无脑写 position:relative —— .cf-side / .cf-bar 是 fixed 的。 */
-    if (getComputedStyle(el).position === 'static') el.style.position = 'relative';
-
-    if (!t.cv) {
-      t.cv = document.createElement('canvas');
-      t.cv.className = CV;
-      t.cv.setAttribute('aria-hidden', 'true');
-      el.insertBefore(t.cv, el.firstChild);
-      t.ctx = t.cv.getContext('2d');
+    var cs;
+    try { cs = getComputedStyle(el); } catch (e) { return false; }
+    if (cs.display === 'none') return false;
+    if (!el.classList.contains(MARK)) {
       el.classList.add(MARK);
-      /* ★ 只在画布真的挂上之后才摘掉元素自己的底色。
-         `.slideout-panel .section` 的 `background: rgba(255,255,255,.5) !important`
-         specificity (0,2,0) 比 `.cf-glass` 的 (0,1,0) 高，必须靠这条更专的规则去压
-         （见 plan3.css 里的 .cf-glass-on）。
-         放在这里而不是直接写死，是为了**玻璃失败时卡片仍然有正常白底** ——
-         `.cf-glass` 是 mount 时才加的，fail() 之后就永远不会加。 */
-      el.classList.add(MARK + '-on');
+      el.classList.add(MARK_ON);
     }
-    t.visible = true;
     return true;
   }
 
-  function renderOne(t) {
-    var el = t.el, cv = t.cv, k = t.kind;
-    var v = vp();
-    var r = el.getBoundingClientRect();
-    if (r.width < 6 || r.height < 6) return;
-
-    /* ★ 只渲染「元素 ∩ 视口」那一段。
-       工程题列表页那张包住整张表格的卡片有几千 px 高，按整块建画布的话
-       每次重绘都是几百万像素，实测一帧 170ms，滚一下像幻灯片。 */
-    var x0 = Math.max(0, r.left), y0 = Math.max(0, r.top);
-    var x1 = Math.min(v.w, r.right), y1 = Math.min(v.h, r.bottom);
-    var winW = x1 - x0, winH = y1 - y0;
-    if (winW < 6 || winH < 6) {
-      if (cv.style.display !== 'none') cv.style.display = 'none';
-      return;
-    }
-    if (cv.style.display === 'none') cv.style.display = '';
-
-    var ox = x0 - r.left, oy = y0 - r.top;      /* 窗口在元素内的偏移 */
-    var W = Math.max(6, Math.round(winW * SCALE));
-    var H = Math.max(6, Math.round(winH * SCALE));
-
-    /* ★★ 性能关键：窗口在**屏幕**上的矩形没变就不重绘。
-       壁纸是 position:fixed 的，屏幕上同一块矩形看到的壁纸永远一样。
-       一张比视口还高的长卡片滚过一屏，窗口一直是「整个视口」——
-       只有卡片的上/下边缘进出视口时窗口才真的变，一屏只需要重绘两次。 */
-    var sx = DOCMODE ? (window.pageXOffset || 0) : 0;
-    var sy = DOCMODE ? (window.pageYOffset || 0) : 0;
-    var originX = (r.left + sx) / texW, originY = (r.top + sy) / texH;
-    var key = originX.toFixed(5) + ',' + originY.toFixed(5) + ','
-      + (r.width / texW).toFixed(5) + ',' + (r.height / texH).toFixed(5) + ','
-      + ox + ',' + oy + ',' + winW + ',' + winH + ',' + SCALE;
-    if (key === t.key && !t.dirty) return;
-    t.key = key; t.dirty = false;
-
-    cv.style.left = ox + 'px';
-    cv.style.top = oy + 'px';
-    cv.style.width = winW + 'px';
-    cv.style.height = winH + 'px';
-    /* 圆角交给 SDF 画（见 shader 末尾），画布不再需要 CSS border-radius */
-
-    if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; }
-
-    /* --- 参数 --- */
-    var R = k.radius === 'css' ? cssRadius(el) : (k.radius || 0);
-    R = Math.max(0, Math.min(R, Math.min(r.width, r.height) / 2));
-
-    /* 折射带按短边自适应：clamp(短边*0.055, refMin, refMax)。
-       窄元素（72px 的收起侧栏）如果给大 band，整条都会变成"边缘"，
-       采样被左右两边互相拉，糊成彩色条纹 —— 所以还有一道短边百分比的硬上限。
-       ★ 上限设 30%：参考自己的按钮就是 48dp 高配 12dp 带子 = 25%，
-         卡在 20% 反而会把参考的数值改掉（12 → 7.2）。
-       位移量恒为 -2×band（参考里 16/-32、12/-24 都是这个比例，破了就变成"糊边"）。 */
-    var short = Math.min(r.width, r.height);
-    var band = Math.max(k.refMin, Math.min(short * 0.055, k.refMax));
-    band = Math.min(band, short * 0.30);
-    var amt = -(k.amt || 2) * band;
-    /* 内壁倒角的宽度：默认取 2.2 倍折射带，但不超过短边的 35% ——
-       否则窄元素（58px 高的顶栏）会被两侧的倒角在中线叠满，糊成一团。 */
-    var innerW = Math.min(k.innerW || band * 2.2, short * 0.35);
-
-    ensureGL(W, H);
-    gl.viewport(0, 0, W, H);
-    gl.uniform4f(uni.uRect, originX, originY, r.width / texW, r.height / texH);
-    gl.uniform2f(uni.uSize, r.width, r.height);
-    gl.uniform4f(uni.uWin, ox, oy, winW, winH);
-    gl.uniform1f(uni.uRadius, R);
-    gl.uniform1f(uni.uRefH, band);
-    gl.uniform1f(uni.uRefAmt, amt);
-    gl.uniform1f(uni.uSat, k.sat === 'page' ? PAGE_SAT : k.sat);
-    gl.uniform1f(uni.uBright, k.bright || 0);
-    gl.uniform1f(uni.uContr, k.contrast == null ? 1 : k.contrast);
-    gl.uniform1f(uni.uSurface, k.surface || 0);
-    gl.uniform1f(uni.uFrost, k.frost || 0);
-    gl.uniform1f(uni.uCA, k.ca || 0);
-    gl.uniform1f(uni.uRimHi, k.rimHi || 0);
-    gl.uniform1f(uni.uFade, k.fade || 0);
-    gl.uniform1f(uni.uRimBlur, k.rimBlur == null ? 1 : k.rimBlur);
-    gl.uniform1f(uni.uHole, k.hole == null ? 1 : k.hole);
-    gl.uniform1f(uni.uInner, k.inner || 0);
-    gl.uniform1f(uni.uInnerW, innerW);
-    gl.uniform1f(uni.uTilt, k.tilt == null ? 0.75 : k.tilt);
-    gl.uniform1f(uni.uSheen, k.sheen || 0);
-    gl.uniform1f(uni.uDbgUV, k.dbgUV || 0);
-
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, rawTex);
-    gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, rimTex);
-    gl.activeTexture(gl.TEXTURE2);
-    gl.bindTexture(gl.TEXTURE_2D, frostTex);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
-
-    /* ⚠ 必须从**底部**取源区域。
-       gl.viewport(0,0,W,H) 的原点在左下角，画出来的是画布底部那条；
-       而 2D canvas 的 drawImage 源坐标原点是左上角。
-       一开始写成 (0,0,W,H) 就是把没画过的地方拷过去 —— 因为当时 GL 上下文用了
-       alpha:false，那片区域是不透明白，卡片于是全黑。 */
-    t.ctx.clearRect(0, 0, W, H);
-    t.ctx.drawImage(glCanvas, 0, glCanvas.height - H, W, H, 0, 0, W, H);
-  }
-
-  /* ---------------- 5. 调度 ---------------- */
-  var queued = false;
-  /* 自测用：window.__cfGlassStats 直接读出「渲染一次花多少毫秒」。
-     光看 rAF 帧间隔没用 —— 无头环境本身就被压到 24fps，测不出真实开销。 */
-  var stats = { paints: 0, ms: 0, last: 0, worst: 0, targets: 0 };
-  window.__cfGlassStats = stats;
-
-  function paint() {
-    queued = false;
-    if (!ready) return;
-    var t0 = (window.performance || Date).now();
-    var list = targets, n = 0;
-    for (var i = 0; i < list.length; i++) {
-      var t = list[i];
-      if (!t.visible) continue;
-      try { renderOne(t); n++; } catch (e) { /* 单个元素失败不影响其他 */ }
-    }
-    var dt = (window.performance || Date).now() - t0;
-    stats.paints++; stats.ms += dt; stats.last = dt;
-    stats.worst = Math.max(stats.worst, dt); stats.targets = n;
-  }
-  function schedule() {
-    if (queued) return;
-    queued = true;
-    if (window.requestAnimationFrame) requestAnimationFrame(paint);
-    else setTimeout(paint, 16);
-  }
-
-  function refreshList() {
-    targets = collect();
-    for (var i = 0; i < targets.length; i++) {
-      if (!targets[i].cv) observe(targets[i]);
-      else targets[i].visible = true;
-    }
-    sweep();
-    schedule();
-  }
-
-  /* /cfai 的 app.js 会把 document.body 整段复制进聊天气泡，克隆出来的卡片会带着
-     .cf-glass 类和一个**空白的** canvas —— 气泡里的卡片就变成没底，字全糊在背景上。
-     清扫：凡是带 .cf-glass 但已不在「活的」目标表里的，摘类 + 删画布，退回 CSS 兜底。 */
+  /* /cfai 等会把 body 克隆进聊天气泡 —— 克隆出来的元素带着 .cf-glass 类，
+     但不在目标表里，玻璃不会画它们 → 摘类，退回 CSS 底色。
+     顺手清掉 v2 遗留的元素内画布（pjax 缓存页可能还带着）。 */
   function sweep() {
     var live = [];
     for (var i = 0; i < targets.length; i++) live.push(targets[i].el);
@@ -916,81 +779,210 @@
       var el = all[j];
       if (live.indexOf(el) >= 0) continue;
       el.classList.remove(MARK);
-      el.classList.remove(MARK + '-on');
-      var c = el.querySelector(':scope > canvas.' + CV);
+      el.classList.remove(MARK_ON);
+      if (el.__cfGlass) { el.__cfGlass.dead = true; }
+      var c = el.querySelector(':scope > canvas.cf-glass__cv');
       if (c && c.parentNode) c.parentNode.removeChild(c);
-      if (el.__cfGlass) { el.__cfGlass.dead = true; el.__cfGlass.watched = false; }
-      if (ro) { try { ro.unobserve(el); } catch (e) {} }
-      el = null;
     }
   }
 
-  function invalidate() {
-    targets.forEach(function (t) { t.key = null; t.dirty = true; });
-    schedule();
-  }
-
-  /* 懒加载：只有进入视口（含 200px 余量）的元素才建画布、才渲染 */
-  var io = null;
-  function observe(t) {
-    if (!('IntersectionObserver' in window)) { mount(t); watchSize(t); return; }
-    if (!io) {
-      io = new IntersectionObserver(function (entries) {
-        var dirty = false;
-        entries.forEach(function (en) {
-          var tt = en.target.__cfGlass;
-          if (!tt) return;
-          if (en.isIntersecting) { mount(tt); tt.cv.style.display = ''; dirty = true; }
-          else { tt.visible = false; if (tt.cv) tt.cv.style.display = 'none'; }
-        });
-        if (dirty) schedule();
-      }, { rootMargin: '200px 0px 200px 0px' });
+  function refreshList() {
+    if (!ready) return;
+    if (canvas && !canvas.isConnected && document.body) document.body.appendChild(canvas);
+    targets = collect();
+    for (var i = 0; i < targets.length; i++) {
+      /* mount 失败（display:none / 无父节点）只从本轮目标里摘掉，
+         绝不标 dead —— 弹层、收起的侧栏稍后显示时还能回来；
+         dead 只给 sweep 里"已从 DOM 消失"的元素用（v2 同语义）。 */
+      if (!mount(targets[i])) targets.splice(i--, 1);
     }
-    io.observe(t.el);
-    watchSize(t);
+    sweep();
+    stats.targets = targets.length;
+    /* 顶点缓冲按需扩容（元素数变了就重建 —— 换页才是低频事件） */
+    var need = Math.max(1, targets.length) * 4 * FLOATS_PER_VERT;
+    if (!verts || verts.length < need) {
+      verts = new Float32Array(Math.max(need, MAX_INSTANCES * 4 * FLOATS_PER_VERT));
+      gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+      gl.bufferData(gl.ARRAY_BUFFER, verts.length * 4, gl.DYNAMIC_DRAW);
+    }
+    dirty = true;
   }
 
-  /* ★★ 尺寸变化必须重绘（2026-10-07 用户报的 bug）★★
-     侧栏是 CSS `:hover { width: … }` + transition 展开/收起的 ——
-     这既不是 window resize，也不是 DOM 节点增删，所以原来那套
-     （window.resize / MutationObserver{childList} / setInterval 4s）
-     一个都接不住。表现就是用户看到的：
-     **"侧栏收起折叠的时候边框不会移动，只有文字动了，滚动几下边框才展开"** ——
-     文字是 CSS 排的当然跟着动，而玻璃画布还停在旧尺寸上，
-     一直要等到 4 秒轮询或者滚动触发重绘才追上。
-
-     ResizeObserver 直接盯元素盒子，宽度一变就标脏 + 排一次重绘。
-     弹层、hover 展开、字体加载后重排、PJAX 换布局…… 全都覆盖。
-     顶栏的 `left` 也会跟着侧栏变（宽度变），所以一并被接住。 */
-  var ro = null;
-  function watchSize(t) {
-    if (!('ResizeObserver' in window) || t.watched) return;
-    if (!ro) {
-      ro = new ResizeObserver(function (entries) {
-        for (var i = 0; i < entries.length; i++) {
-          var tt = entries[i].target.__cfGlass;
-          if (tt) tt.dirty = true;
+  /* ---------------- 5. 每帧同步 + 绘制 ---------------- */
+  function fillVerts(v) {
+    var o = 0, n = 0;
+    for (var i = 0; i < targets.length; i++) {
+      var t = targets[i];
+      if (!t.visible || !t.rect) {
+        /* 不可见 → 4 顶点塌成一个点，零面积三角形不出片元 */
+        for (var k = 0; k < 4; k++) {
+          var z = o + k * FLOATS_PER_VERT;
+          verts[z] = 0; verts[z + 1] = 0; verts[z + 2] = 0; verts[z + 3] = 0;
+          verts[z + 4] = 0; verts[z + 5] = 0; verts[z + 6] = 0; verts[z + 7] = 0; verts[z + 8] = 0;
         }
-        schedule();
-      });
+        o += 4 * FLOATS_PER_VERT;
+        continue;
+      }
+      var r = t.rect;
+      var cx = r.l + r.w / 2 - v.w / 2;
+      var cy = -(r.t + r.h / 2 - v.h / 2);
+      var hw = r.w / 2, hh = r.h / 2;
+      var pr = t.radius, pb = t.band, po = t.off;
+      /* 四角：TL(uv 0,1) TR(1,1) BR(1,0) BL(0,0)，索引按 TL,TR,BR/TL,BR,BL 取。
+         手工展开写顶点，滚动热路径里不做小数组分配。 */
+      var z2 = o;
+      /* TL */
+      verts[z2] = cx - hw; verts[z2 + 1] = cy + hh;
+      verts[z2 + 2] = 0; verts[z2 + 3] = 1;
+      verts[z2 + 4] = r.w; verts[z2 + 5] = r.h;
+      verts[z2 + 6] = pr; verts[z2 + 7] = pb; verts[z2 + 8] = po;
+      z2 += FLOATS_PER_VERT;
+      /* TR */
+      verts[z2] = cx + hw; verts[z2 + 1] = cy + hh;
+      verts[z2 + 2] = 1; verts[z2 + 3] = 1;
+      verts[z2 + 4] = r.w; verts[z2 + 5] = r.h;
+      verts[z2 + 6] = pr; verts[z2 + 7] = pb; verts[z2 + 8] = po;
+      z2 += FLOATS_PER_VERT;
+      /* BR */
+      verts[z2] = cx + hw; verts[z2 + 1] = cy - hh;
+      verts[z2 + 2] = 1; verts[z2 + 3] = 0;
+      verts[z2 + 4] = r.w; verts[z2 + 5] = r.h;
+      verts[z2 + 6] = pr; verts[z2 + 7] = pb; verts[z2 + 8] = po;
+      z2 += FLOATS_PER_VERT;
+      /* BL */
+      verts[z2] = cx - hw; verts[z2 + 1] = cy - hh;
+      verts[z2 + 2] = 0; verts[z2 + 3] = 0;
+      verts[z2 + 4] = r.w; verts[z2 + 5] = r.h;
+      verts[z2 + 6] = pr; verts[z2 + 7] = pb; verts[z2 + 8] = po;
+      o += 4 * FLOATS_PER_VERT;
+      n++;
     }
-    t.watched = true;
-    ro.observe(t.el);
+    liveCount = n;
+    stats.live = n;
   }
 
-  /* ---------------- 6. 线上调参钩子 ----------------
-     部署一次很贵（Cloudflare 缓存 public/ 4 小时，得靠 VERSION 破），
-     所以把参数表暴露出来：改一个数就能立刻看到效果，不用重新上传。
-         __cfGlassTune('card', { refH: 24, surface: .08 })
-         __cfGlassTune(null,   { ca: 1 })          // 所有元素
-         __cfGlassKinds                            // 看当前值
-     调好之后把数值抄回上面的 KINDS，再递增 index.ts 的 VERSION。 */
+  function draw(v) {
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    if (!targets.length) { stats.draws++; return; }
+    gl.useProgram(prog);
+    gl.uniform2f(uni.uResolution, v.w, v.h);
+    gl.uniform2f(uni.uScroll, DOCMODE ? (window.pageXOffset || 0) : 0,
+                            DOCMODE ? (window.pageYOffset || 0) : 0);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, frostTex);
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, verts.subarray(0, targets.length * 4 * FLOATS_PER_VERT));
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
+    /* 画全部 quad：不可见的已经塌成零面积三角形，GPU 上不出片元；
+       索引按元素在缓冲里的实际槽位取 —— 所以这里必须是 targets.length 而不是 liveCount */
+    gl.drawElements(gl.TRIANGLES, targets.length * 6, gl.UNSIGNED_SHORT, 0);
+    stats.draws++;
+  }
+
+  /* 元素参数（圆角/折射带）只在尺寸变化时重算 —— getComputedStyle 有开销。
+     band/off 先按 kind 配置，再卡一道「短边 35%」上限：
+     24px 的按钮要是整条都变成"边缘"，两侧采样会互相拉扯糊成彩条；
+     大元素（≥57px 短边）拿到的就是 demo 的 20/16 原值。 */
+  function refreshParams(t, r) {
+    var k = t.kind;
+    var short = Math.min(r.w, r.h);
+    var R = cssRadius(t.el);
+    t.radius = Math.max(0, Math.min(R, short / 2));
+    var kb = (k.band != null ? k.band : BAND) * (TUNE.bandScale || 1);
+    var ko = (k.off != null ? k.off : OFFSET) * (TUNE.offScale || 1);
+    /* 上限用短边一半（不是 0.35）：demo 的列表行 44px 高、折射带 20px，
+       整条都在折射区里 —— 那正是 demo 里玻璃条"整条在掰"的观感来源。
+       0.35 会把行内折射带压到 15px，反而削弱它。 */
+    t.band = Math.min(kb, short * 0.5);
+    t.off = t.band * (ko / kb);
+  }
+
+  function frame() {
+    requestAnimationFrame(frame);
+    if (!ready) return;
+
+    /* FPS 角标（demo 同款） */
+    fps.frames++;
+    var now = performance.now();
+    if (fps.last && now - fps.last >= 1000) {
+      var f = Math.round(fps.frames * 1000 / (now - fps.last));
+      stats.fps = f;
+      if (fps.el) {
+        fps.el.textContent = f + ' FPS · ' + targets.length + ' 块' + (TUNE.auto ? ' · 自动' : ' · 手动');
+        fps.el.style.color = f < 50 ? '#ff6b6b' : '#4ecdc4';
+      }
+      fps.frames = 0;
+    }
+    if (!fps.last) fps.last = now;
+
+    var v = vp();
+    var dprNow = Math.min(window.devicePixelRatio || 1, MAX_DPR);
+    /* 视口尺寸**或 devicePixelRatio** 变化都要重建画布缓冲 ——
+       Windows 缩放/浏览器缩放/跨屏拖动都会改 dpr，漏掉的话整块玻璃会被拉伸变糊。 */
+    if (v.w !== lastW || v.h !== lastH || dprNow !== dpr) {
+      lastW = v.w; lastH = v.h;
+      dpr = dprNow;
+      canvas.width = Math.round(v.w * dpr);
+      canvas.height = Math.round(v.h * dpr);
+      canvas.style.width = v.w + 'px';
+      canvas.style.height = v.h + 'px';
+      dirty = true;
+    }
+
+    /* 只读不写地扫一遍矩形：一帧只触发一次 layout。
+       矩形变了（滚动/hover 展开/换页动画）→ 标脏；没变 → 整帧跳过重绘。 */
+    var changed = false;
+    for (var i = 0; i < targets.length; i++) {
+      var t = targets[i];
+      var r;
+      try { r = t.el.getBoundingClientRect(); } catch (e) { t.visible = false; continue; }
+      var vis = r.width >= 6 && r.height >= 6
+        && r.right > -60 && r.bottom > -60
+        && r.left < v.w + 60 && r.top < v.h + 60;
+      var l = Math.round(r.left * 10) / 10, tp = Math.round(r.top * 10) / 10;
+      var w = Math.round(r.width * 10) / 10, h = Math.round(r.height * 10) / 10;
+      var old = t.rect;
+      var sizeChanged = !old || old.w !== w || old.h !== h;
+      if (!old || old.l !== l || old.t !== tp || sizeChanged) changed = true;
+      if (sizeChanged || t.radius < 0) refreshParams(t, { w: r.width, h: r.height });
+      t.rect = { l: l, t: tp, w: w, h: h };
+      t.visible = vis;
+    }
+    if (changed) dirty = true;
+    if (DOCMODE) dirty = true;    /* 文档模式壁纸跟着文档滚，滚动会变采样，保守重绘 */
+
+    if (dirty) {
+      dirty = false;
+      fillVerts(v);
+      draw(v);
+    }
+  }
+
+  /* ---------------- 6. 线上调参钩子（语义与 v2 一致） ---------------- */
+  window.__cfGlassStats = stats;
+  /* 一把抓的状态总览：__cfGlassState()
+     { ready, fail, targets, live, docmode, sat, override, draws, fps } */
+  window.__cfGlassState = function () {
+    return {
+      ready: ready,
+      fail: document.documentElement.getAttribute('data-glass-fail') || null,
+      targets: targets.length,
+      live: liveCount,
+      docmode: DOCMODE,
+      sat: PAGE_SAT,
+      override: bgOverride(),
+      draws: stats.draws,
+      fps: stats.fps,
+      dpr: dpr,
+      vp: vp(),
+    };
+  };
   window.__cfGlassKinds = KINDS;
-  /* 当前生效的主题开关（读的是主题插件注入的 window.CfTheme）：
-       __cfGlassTheme        // { tid, name, glassSide, glassBar, glassLocal, bg } 或 undefined
-       __cfGlassTheme.kinds()// { side:true, bar:true, card:true, btn:true }  映射结果
-       __cfGlassTheme({ glassLocal: false })   // 临时改开关，立刻重收集（刷新即还原）
-     ⚠ 仅调试用：刷新页面就回到服务端注入的值。 */
+  window.__cfGlassCanvas = function () { return canvas; };
   window.__cfGlassTheme = function (patch) {
     if (patch) window.CfTheme = Object.assign({}, window.CfTheme || {}, patch);
     refreshList();
@@ -1001,119 +993,246 @@
     KINDS.forEach(function (k) { o[k.key] = kindOn(k.key); });
     return o;
   };
+  /* __cfGlassTune 两种用法：
+     · __cfGlassTune('card', { band: 24, off: 18 })   → 按类改折射带/位移
+     · __cfGlassTune(null,   { surface: .15, vibrancy: 1.4 }) → 改全局体感层
+     改完即脏重绘，刷新还原。 */
   window.__cfGlassTune = function (key, patch) {
     var n = 0;
-    KINDS.forEach(function (k) {
-      if (key && k.key !== key) return;
-      for (var p in patch) if (Object.prototype.hasOwnProperty.call(patch, p)) k[p] = patch[p];
-      n++;
-    });
-    invalidate();
+    if (key) {
+      KINDS.forEach(function (k) {
+        if (k.key !== key) return;
+        if (patch && patch.band != null) k.band = patch.band;
+        if (patch && patch.off != null) k.off = patch.off;
+        n++;
+      });
+      for (var i = 0; i < targets.length; i++) {
+        var t = targets[i];
+        if (t.kind.key === key && t.rect) refreshParams(t, { w: t.rect.w, h: t.rect.h });
+      }
+    } else if (patch) {
+      for (var p in patch) {
+        if (Object.prototype.hasOwnProperty.call(TUNE, p) && patch[p] != null) TUNE[p] = patch[p];
+      }
+      TUNE.auto = false;          /* 手动调过就不再自动校准 */
+      applyTuneUniforms();
+      n = 1;
+    }
+    dirty = true;
     return n;
   };
-
-  /* 换壁纸（调试 / 演示用）。
-     glass.js 只在启动时读一次壁纸（start() 里 loadImage），页面后期换背景它不会知道。
-     有了这个钩子就能在**同一个页面**里 A/B 两套壁纸，不用重新部署：
-         __cfGlassWallpaper('https://…/wallpaper.webp')
-     ⚠ 必须同时把页面背景也换掉，否则玻璃采样的是新图、页面显示的还是旧图，两边对不上：
-         body::before { background-image: url('…') !important }
-     返回 Promise<string>，resolve 出新的纹理尺寸。 */
+  /* 质感预设：
+     'demo'   = 纯 demo 数学（默认，与用户验收的原版完全一致）
+     'auto'   = 按壁纸亮度/对比度自动加"玻璃体感层"
+     'light'  / 'strong' = 手动档位（会关闭 auto） */
+  var PRESETS = {
+    auto:   null,   /* 特殊：恢复自动校准 */
+    demo:   { surface: 0, sheen: 0, inner: 0, vibrancy: 1, rim: 0, ca: 0, tint: 0, edgeLight: 0,
+              bandScale: 1, offScale: 1, frost: 0 },
+    light:  { surface: 0.05, sheen: 0.85, inner: 0.65, vibrancy: 1.30, rim: 0.70, ca: 0.25, tint: 0.10, edgeLight: 0.35,
+              bandScale: 1, offScale: 1, frost: 0.30 },
+    strong: { surface: 0.06, sheen: 1.10, inner: 0.80, vibrancy: 1.50, rim: 0.90, ca: 0.45, tint: 0.16, edgeLight: 0.55,
+              bandScale: 1.4, offScale: 1.6, frost: 0.40 },
+  };
+  window.__cfGlassPreset = function (name) {
+    if (name === 'auto') {
+      TUNE.auto = true;
+      autoCalibrate();
+      return 'auto';
+    }
+    var p = PRESETS[name];
+    if (!p) return Object.keys(PRESETS);
+    for (var k in p) TUNE[k] = p[k];
+    TUNE.auto = false;              /* 手动档位关闭自动校准 */
+    applyTuneUniforms();
+    return JSON.parse(JSON.stringify(TUNE));
+  };
   window.__cfGlassWallpaper = function (url) {
-    return loadImage(url).then(function (img) {
-      if (!buildTextures(img)) throw new Error('texture size');
-      refreshList();
-      invalidate();
-      return texW + 'x' + texH;
+    return loadImage(url).then(function (im) {
+      wpImg = im;
+      uploadTexture();
+      return wpImg.naturalWidth + 'x' + wpImg.naturalHeight;
     });
   };
 
   /* ---------------- 7. 生命周期 ---------------- */
   function cleanupOld() {
-    /* 清掉上一版 html2canvas 折射留下的东西 */
+    /* 清掉 v1（html2canvas）时代残留的东西 */
     var old = document.getElementById('cf-refract');
     if (old && old.parentNode) old.parentNode.removeChild(old);
+    /* 用户要求移除 FPS 角标：清掉 pjax 缓存页里可能残留的旧角标 */
+    var fb = document.getElementById(FPS_ID);
+    if (fb && fb.parentNode) fb.parentNode.removeChild(fb);
+    fps.el = null;
     document.documentElement.classList.remove('cf-refract-on');
-    document.querySelectorAll('iframe[aria-hidden="true"]').forEach(function (f) {
-      var st = f.getAttribute('style') || '';
-      if (st.indexOf('-99999') >= 0 && f.parentNode) f.parentNode.removeChild(f);
-    });
   }
 
-  function boot() {
-    cleanupOld();
-    /* 注意：窄屏**也**要走到这里 —— 手机上要保留卡片/按钮玻璃，
-       只是 collect() 会跳过 side/bar（那两类在窄屏不可见）。
-       `.cf-side` / `.cf-bar` 在窄屏依然存在于 DOM（只是 display:none），
-       所以下面这个存在性检查照常通过。 */
-    if (!document.querySelector('.cf-side') && !document.querySelector('.cf-bar')) {
-      if ((boot.n = (boot.n || 0) + 1) < 40) return setTimeout(boot, 60);
-      return;
+  function initCanvas() {
+    canvas = document.getElementById(CANVAS_ID);
+    if (!canvas) {
+      canvas = document.createElement('canvas');
+      canvas.id = CANVAS_ID;
     }
-    /* 壁纸是页面加载后才挂上的，得等（见 wallpaper() 的注释） */
-    var tries = 0;
-    (function findWallpaper() {
-      var wp = wallpaper();
-      if (wp) return start(wp);
-      if (++tries > 80) return fail('no wallpaper');       /* 80 × 150ms ≈ 12s */
-      setTimeout(findWallpaper, 150);
-    })();
+    /* 关键三件事：
+       · fixed + inset 0：和壁纸同参照系（视口）；
+       · z-index:-1：盖住 body::before（同为 -1，树序在它之后），
+         同时压在一切正文（正常流 → 更高层）之下；
+       · pointer-events:none：整张画布对交互完全隐形。 */
+    canvas.style.cssText =
+      'position:fixed;left:0;top:0;width:100vw;height:100vh;' +
+      'pointer-events:none;z-index:-1;display:block;';
+    canvas.setAttribute('aria-hidden', 'true');
+    document.body.appendChild(canvas);
+    injectSlabCss();
   }
 
-  /* 跨断点：重新收集一次。
-     窄 → 宽  side/bar 这两类回到列表里（collect 不再跳过）；
-     宽 → 窄  它们从列表里消失，sweep() 顺手摘掉画布与类。
-     不用 window.resize —— matchMedia 的 change 只在真正跨过 600px 时触发。 */
-  (function watchNarrow() {
-    if (!window.matchMedia) return;
-    var mq = window.matchMedia('(max-width: 600px)');
-    var last = mq.matches;
-    var on = function () {
-      if (mq.matches === last) return;
-      last = mq.matches;
-      refreshList();
-    };
-    if (mq.addEventListener) mq.addEventListener('change', on);
-    else if (mq.addListener) mq.addListener(on);
-  })();
+  /* demo 的玻璃元素自带 1px 白色包边 + 投影 —— "玻璃板"的轮廓定义。
+     plan3.css 出于旧考虑把 border 摘成了 0，这里用 outline 补回
+     （outline 独立于 border、跟随圆角、不会和 plan3 的规则打架），
+     玻璃失败时随 .cf-glass 类一起消失。
+     另外：新纳入的列表条目 / chip 在 plan3.css 里没有"摘底色"规则，
+     必须在这里摘掉它们自己的白底和 backdrop-filter，否则玻璃透不出来。 */
+  function injectSlabCss() {
+    var id = 'cf-glass-slab';
+    var st = document.getElementById(id);
+    if (!st) {
+      st = document.createElement('style');
+      st.id = id;
+      document.head.appendChild(st);
+    }
+    st.textContent =
+      '.cf-glass{outline:1px solid rgba(255,255,255,.10);outline-offset:-1px;' +
+      'box-shadow:0 8px 32px rgba(0,0,0,.3)!important}' +
+      /* Hydro 主程序(hydro entry.js)会在 .main 里插一张全屏装饰 canvas
+         （id 形如 c_n19 / c_n24，position:fixed / opacity:.5 / z-index:-1）。
+         它虽然 DOM 树序在玻璃 canvas 之前，但处在 .main 自身的层叠上下文里，
+         实际绘制会压到玻璃 canvas 之上：顶栏里出现一条水平深线（那张画布的
+         绘制边界），且线上/线下高光不一致。把它降到玻璃 canvas 之下即可，
+         装饰本身保留（壁纸线稿照常可见）。A/B 实测 z-index:-2 与 opacity:0
+         的顶栏表现完全一致，说明这一条就是根因。 */
+      /* ⚠ 2026-12-04 实测修正：这张 canvas 的父节点是 .main 里的 DIV，
+         它自己创建层叠上下文，z-index:-2 只在那个上下文内有效，逃不出来，
+         实际仍绘制在玻璃 canvas(BODY 直属 z:-1)之上 —— 就是用户说的
+         "顶层只有透明没折射、滚动才露出第二层折射"的根因。必须直接隐藏。 */
+      'canvas[id^="c_n"]{display:none!important}' +
+      'html.cf-glass-fail .cf-glass{outline:none}';
+  }
 
-  function start(wp) {
-    DOCMODE = !wp.fixed;
-    SCALE = Math.max(1, Math.min(window.devicePixelRatio || 1, MAX_SCALE));
-    measurePageSat();          /* 必须在第一次 renderOne 之前 */
-    try { initGL(); } catch (e) { return fail('gl: ' + e.message); }
-
-    loadImage(wp.url).then(function (img) {
-      if (!buildTextures(img)) return fail('texture size');
-      ready = true;
-      refreshList();
-      var t = 0;
-      window.addEventListener('resize', function () {
-        clearTimeout(t);
-        t = setTimeout(function () {
-          SCALE = Math.max(1, Math.min(window.devicePixelRatio || 1, MAX_SCALE));
-          if (buildTextures(img)) { refreshList(); invalidate(); }
-        }, 200);
-      });
-      var raf = window.requestAnimationFrame;
-      window.addEventListener('scroll', function () { raf ? raf(schedule) : schedule(); }, { passive: true });
-      document.addEventListener('pjax-end', function () { setTimeout(refreshList, 60); });
-      var mo = new MutationObserver(function () {
-        clearTimeout(mo.t);
-        mo.t = setTimeout(function () { refreshList(); }, 300);
-      });
-      mo.observe(document.body, { childList: true, subtree: true });
-      setInterval(function () { if (document.body && document.body.childElementCount) refreshList(); }, 4000);
-      log('ready', targets.length, 'targets, texture', texW + 'x' + texH,
-        DOCMODE ? '(document mode)' : '(fixed mode)', 'scale', SCALE);
-    }).catch(function (e) { fail('img: ' + e.message); });
+  function initFps() {
+    try {
+      fps.show = !(window.localStorage && localStorage.getItem('cf-glass-fps') === '0')
+        && !/[?&]glassfps=0/.test(location.search);
+    } catch (e) { fps.show = true; }
+    if (!fps.show) return;
+    var d = document.createElement('div');
+    d.id = FPS_ID;
+    d.style.cssText =
+      'position:fixed;right:16px;bottom:16px;z-index:2147483000;' +
+      'padding:8px 14px;border-radius:12px;background:rgba(0,0,0,.6);' +
+      'border:1px solid rgba(255,255,255,.2);' +
+      'font:600 13px/1 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;' +
+      'color:#f6c344;pointer-events:none;transition:opacity .4s;';
+    d.textContent = '玻璃: 启动中…';
+    document.body.appendChild(d);
+    fps.el = d;
+  }
+  function badge(text, color) {
+    if (!fps.el) return;
+    fps.el.textContent = text;
+    if (color) fps.el.style.color = color;
   }
 
   function fail(reason) {
     ready = false;
+    dirty = false;
+    if (canvas && canvas.parentNode) canvas.parentNode.removeChild(canvas);
+    /* 摘掉所有玻璃类，元素退回 plan3.css 的 CSS 底色（白纱 + 描边兜底） */
+    document.querySelectorAll('.' + MARK).forEach(function (el) {
+      el.classList.remove(MARK);
+      el.classList.remove(MARK_ON);
+    });
     document.documentElement.classList.add(FALLBACK);
     document.documentElement.setAttribute('data-glass-fail', reason);
+    /* 角标变红、报出原因，8 秒后再撤 —— 截图/肉眼都能直接看到失败原因 */
+    badge('玻璃已停用: ' + reason, '#ff6b6b');
+    setTimeout(function () {
+      if (fps.el && fps.el.parentNode) fps.el.parentNode.removeChild(fps.el);
+      fps.el = null;
+    }, 8000);
     try { console.warn('[cf-glass] disabled:', reason); } catch (e) {}
+  }
+
+  function bindEvents() {
+    /* 滚动/resize 都由 frame 的矩形轮询兜住（壁纸 fixed，矩形不变就不用重绘），
+       这里只挂 DOM 结构类的事件：换页 → 重新收集 */
+    document.addEventListener('pjax-end', function () { setTimeout(refreshList, 60); });
+    mo = new MutationObserver(function () {
+      clearTimeout(mo.t);
+      mo.t = setTimeout(refreshList, 300);
+    });
+    mo.observe(document.body, { childList: true, subtree: true });
+    setInterval(refreshList, 4000);
+    (function watchNarrow() {
+      if (!window.matchMedia) return;
+      var mq = window.matchMedia('(max-width: 600px)');
+      var last = mq.matches;
+      var on = function () {
+        if (mq.matches === last) return;
+        last = mq.matches;
+        refreshList();
+      };
+      if (mq.addEventListener) mq.addEventListener('change', on);
+      else if (mq.addListener) mq.addListener(on);
+    })();
+    /* 主题换壁纸（acrylic 动态换背景时）：
+       __cfGlassWallpaper 只换玻璃纹理 —— 页面背景要同步换，两边才对得上 */
+  }
+
+  function boot() {
+    try {
+      cleanupOld();
+      /* 用户要求移除右下角 FPS 角标：不再初始化。frame() 里对 fps.el 有判空，安全。 */
+      /* 等 .cf-side / .cf-bar 出现（Sidebar 插件的 DOM 也是注入的） */
+      if (!document.querySelector('.cf-side') && !document.querySelector('.cf-bar')) {
+        if ((boot.n = (boot.n || 0) + 1) < 40) return setTimeout(boot, 60);
+        return badge('玻璃: 未找到侧栏 DOM', '#ff6b6b');
+      }
+      /* 等壁纸挂上（acrylic 是页面加载后 JS 挂的） */
+      var tries = 0;
+      (function findWallpaper() {
+        var wp;
+        try { wp = wallpaper(); } catch (e) { return fail('probe: ' + e.message); }
+        if (wp) return start(wp);
+        badge('玻璃: 等壁纸出现 ' + tries + '/80…');
+        if (++tries > 80) return fail('no wallpaper');       /* 80 × 150ms ≈ 12s */
+        setTimeout(findWallpaper, 150);
+      })();
+    } catch (e) { fail('boot: ' + e.message); }
+  }
+
+  function start(wp) {
+    try {
+      DOCMODE = !wp.fixed;
+      if (DOCMODE) log('⚠ 壁纸不是 fixed 定位：滚动采样走近似补偿');
+      /* 覆盖壁纸时把页面背景也换成同一张，玻璃采样与肉眼所见保持一致 */
+      if (bgOverride()) injectBgStyle(wp.url);
+      measurePageSat();
+      initCanvas();
+      initGL();
+    } catch (e) { return fail('gl: ' + e.message); }
+    loadImage(wp.url).then(function (im) {
+      wpImg = im;
+      uploadTexture();
+      ready = true;
+      refreshList();
+      requestAnimationFrame(frame);
+      bindEvents();
+      badge('玻璃: 就绪', '#4ecdc4');
+      log('ready: ' + targets.length + ' targets, tex ' +
+        wpImg.naturalWidth + 'x' + wpImg.naturalHeight,
+        DOCMODE ? '(document mode)' : '(fixed mode)',
+        'sat', PAGE_SAT);
+    }).catch(function (e) { fail('img: ' + e.message); });
   }
 
   if (document.readyState === 'loading') {
