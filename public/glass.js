@@ -721,6 +721,9 @@
     /* 主题设置/广场这类"表单页"不参与玻璃：卡片透明后表单文字直接压在
        壁纸上（浅蓝底 + 浅色字）根本看不清，可读性优先。 */
     var formPage = /^\/theme\//.test(location.pathname);
+    /* 游戏页使用自己的牌桌/卡牌视觉；LiquidGlass 不应重绘游戏页面。 */
+    var gamesPage = /(?:^|\/)games(?:\/|$)/.test(location.pathname);
+    if (gamesPage) return found;
     /* pjax 从别的页面跳过来时，卡片上还留着 .cf-glass 类 → 会被摘掉底色变透明。
        这里主动摘干净，让表单页回到不透明卡片。 */
     if (formPage) {

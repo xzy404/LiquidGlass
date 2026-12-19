@@ -227,7 +227,7 @@ const NEEDS_SCRIPT = new Set([2, 3]);
  *      功能零变化，纯粹是不想让下一个人照着过时注释排查。
  *      （这种"过时注释害人"在这份代码里已经发生过，所以宁可多花一轮 MISS 也要改。）
  */
-const VERSION = '20261218b1';
+const VERSION = '20261218sgsfix1';
 
 export async function apply(ctx: any, config: any) {
   const plan = Number(config?.plan ?? 3);
